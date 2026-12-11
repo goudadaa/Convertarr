@@ -1,5 +1,6 @@
 # Stage 1: Build Go Worker Node binary (zero-CGO)
-FROM golang:1.24-bookworm AS go-builder
+FROM golang:1-bookworm AS go-builder
+ENV GOTOOLCHAIN=auto
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -8,6 +9,10 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o
 
 # Stage 2: Runtime with ffmpeg + Intel QSV/VAAPI + NVIDIA Container Toolkit env support
 FROM ubuntu:24.04
+LABEL org.opencontainers.image.source="https://github.com/goudadaa/Convertarr" \
+      org.opencontainers.image.description="Convertarr Worker Node with Intel QSV/VAAPI and NVIDIA NVENC runtime support" \
+      org.opencontainers.image.licenses="MIT"
+
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -1,0 +1,11 @@
+.git
+dist
+data
+scratch
+*.db
+*.db-wal
+*.db-shm
+node.json
+controller.json
+web/node_modules
+web/dist

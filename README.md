@@ -27,11 +27,16 @@ Double-click `dist/controller-windows-amd64.exe` (or run `./dist/controller-linu
 1. Click **Add Worker Node → 1-Click Background Install** in the Web UI.
 2. Run the 1-line PowerShell (`irm ... | iex`) or Linux Bash (`curl ... | bash`) installer to install, pre-pair, and register auto-start (Windows Startup / Linux `systemd`).
 
-**Option C — Docker Compose:**
+**Option C — Docker Compose (Pre-built GHCR Images):**
+Download [docker-compose.yml](docker-compose.yml) (no repo clone needed), adjust the `./media:/media` volume mount to your media path, and run:
 ```sh
-docker compose up -d --build
+docker compose up -d
 ```
-See [docker-compose.yml](docker-compose.yml) for media volume mounts and optional worker GPU passthrough.
+Images are published automatically to GitHub Container Registry by [docker.yml](.github/workflows/docker.yml):
+- `ghcr.io/goudadaa/convertarr-controller:latest` (includes bundled Windows & Linux worker binaries for 1-click download from the Web UI)
+- `ghcr.io/goudadaa/convertarr-node:latest` (with Intel QSV/VAAPI & NVIDIA runtime support)
+
+See [docker-compose.yml](docker-compose.yml) for `network_mode: host` (LAN auto-discovery), optional `CONVERTARR_UI_PASSWORD`, and GPU passthrough examples.
 
 ## Building from Source
 

@@ -7,11 +7,13 @@ COPY web/ ./
 RUN npm run build
 
 # Stage 2: Build Go Controller + pre-built Worker Node binaries for 1-click download
-FROM golang:1.24-bookworm AS go-builder
+FROM golang:1-bookworm AS go-builder
+ENV GOTOOLCHAIN=auto
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . ./
+RUN rm -rf ./web/dist
 COPY --from=web-builder /src/web/dist ./web/dist
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/convertarr-controller ./cmd/controller && \
     mkdir -p /out/binaries && \
@@ -20,6 +22,10 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o
 
 # Stage 3: Minimal runtime with ffmpeg/ffprobe
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.source="https://github.com/goudadaa/Convertarr" \
+      org.opencontainers.image.description="Convertarr Central Controller for distributed H.265 media transcoding" \
+      org.opencontainers.image.licenses="MIT"
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     ffmpeg \
