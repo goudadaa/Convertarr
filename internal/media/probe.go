@@ -41,6 +41,8 @@ type FFprobeStream struct {
 	Index            int                `json:"index"`
 	CodecName        string             `json:"codec_name"`
 	CodecType        string             `json:"codec_type"`
+	Width            int                `json:"width"`
+	Height           int                `json:"height"`
 	PixFmt           string             `json:"pix_fmt"`
 	BitsPerRawSample string             `json:"bits_per_raw_sample"`
 	ColorPrimaries   string             `json:"color_primaries"`
@@ -57,16 +59,20 @@ type FFprobeStream struct {
 type ProbeSummary struct {
 	Raw          FFprobeOutput
 	VideoCodec   string
+	VideoHeight  int
 	BitrateKbps  int
 	DurationSec  float64
 	SizeBytes    int64
 }
 
-// DetectedEncoders indicates which H.265 encoders passed a live synthetic 1-frame encode test.
+// DetectedEncoders indicates which HEVC and AV1 encoders passed a live synthetic 1-frame encode test.
 type DetectedEncoders struct {
-	NVENC bool `json:"nvenc"`
-	QSV   bool `json:"qsv"`
-	CPU   bool `json:"cpu"`
+	NVENC    bool `json:"nvenc"`
+	QSV      bool `json:"qsv"`
+	CPU      bool `json:"cpu"`
+	AV1NVENC bool `json:"av1_nvenc,omitempty"`
+	AV1QSV   bool `json:"av1_qsv,omitempty"`
+	AV1CPU   bool `json:"av1_cpu,omitempty"`
 }
 
 // Probe runs ffprobe on a media file and returns parsed metadata.
@@ -107,6 +113,7 @@ func Probe(ctx context.Context, filePath string) (*ProbeSummary, error) {
 	for _, s := range out.Streams {
 		if s.CodecType == "video" && s.Disposition.AttachedPic == 0 && summary.VideoCodec == "" {
 			summary.VideoCodec = strings.ToLower(s.CodecName)
+			summary.VideoHeight = s.Height
 			if b, err := strconv.ParseInt(s.BitRate, 10, 64); err == nil && b > 0 {
 				videoBitrateBps = b
 			}
@@ -173,12 +180,15 @@ func DetectDRIRenderDevice() string {
 	return ""
 }
 
-// ProbeEncoders tests hevc_nvenc, hevc_qsv, and libx265 with a 1-frame synthetic lavfi encode.
+// ProbeEncoders tests HEVC and AV1 encoders with a 1-frame synthetic lavfi encode.
 func ProbeEncoders(ctx context.Context) DetectedEncoders {
 	return DetectedEncoders{
-		NVENC: testEncoder(ctx, "hevc_nvenc"),
-		QSV:   testEncoder(ctx, "hevc_qsv"),
-		CPU:   testEncoder(ctx, "libx265"),
+		NVENC:    testEncoder(ctx, "hevc_nvenc"),
+		QSV:      testEncoder(ctx, "hevc_qsv"),
+		CPU:      testEncoder(ctx, "libx265"),
+		AV1NVENC: testEncoder(ctx, "av1_nvenc"),
+		AV1QSV:   testEncoder(ctx, "av1_qsv"),
+		AV1CPU:   testEncoder(ctx, "libsvtav1"),
 	}
 }
 
@@ -186,14 +196,18 @@ func testEncoder(ctx context.Context, encoder string) bool {
 	testCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
+	isQSV := encoder == "hevc_qsv" || encoder == "av1_qsv"
+	renderDev := ""
+	if isQSV {
+		renderDev = DetectDRIRenderDevice()
+	}
+
 	var args []string
-	if encoder == "hevc_qsv" {
-		if renderDev := DetectDRIRenderDevice(); renderDev != "" {
-			args = append(args,
-				"-init_hw_device", "qsv=hw:"+renderDev,
-				"-filter_hw_device", "hw",
-			)
-		}
+	if isQSV && renderDev != "" {
+		args = append(args,
+			"-init_hw_device", "qsv=hw:"+renderDev,
+			"-filter_hw_device", "hw",
+		)
 	}
 
 	args = append(args,
@@ -203,8 +217,8 @@ func testEncoder(ctx context.Context, encoder string) bool {
 		"-frames:v", "1",
 	)
 
-	if encoder == "hevc_qsv" {
-		if DetectDRIRenderDevice() != "" {
+	if isQSV {
+		if renderDev != "" {
 			args = append(args, "-vf", "format=nv12,hwupload=extra_hw_frames=64")
 		} else {
 			args = append(args, "-pix_fmt", "nv12")

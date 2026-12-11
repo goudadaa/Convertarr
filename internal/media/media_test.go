@@ -135,6 +135,53 @@ func TestBuildEncodeArgs(t *testing.T) {
 	if !containsSub(joinSlice(argsCPU), "-c:v libx265 -preset slow -crf 24 -pix_fmt yuv420p10le") {
 		t.Fatalf("unexpected CPU args: %v", argsCPU)
 	}
+
+	// AV1 NVENC
+	argsAV1NV, err := BuildEncodeArgsWithDevice("in.mkv", "out.mkv", "av1_nvenc", protocol.QualityBalanced, sm, "", "")
+	if err != nil {
+		t.Fatalf("AV1 NVENC error: %v", err)
+	}
+	joinedAV1NV := joinSlice(argsAV1NV)
+	for _, want := range []string{"-c:v av1_nvenc", "-preset p6", "-cq 30", "-multipass fullres", "-pix_fmt p010le"} {
+		if !containsSub(joinedAV1NV, want) {
+			t.Fatalf("expected %q in AV1 NVENC args: %s", want, joinedAV1NV)
+		}
+	}
+	if containsSub(joinedAV1NV, "main10") {
+		t.Fatalf("AV1 NVENC should not pass HEVC main10 profile: %s", joinedAV1NV)
+	}
+
+	// AV1 QSV (without and with Linux DRM device)
+	argsAV1QSVWin, err := BuildEncodeArgsWithDevice("in.mkv", "out.mkv", "av1_qsv", protocol.QualityHighFidelity, sm, "", "")
+	if err != nil {
+		t.Fatalf("AV1 QSV Windows error: %v", err)
+	}
+	if !containsSub(joinSlice(argsAV1QSVWin), "-c:v av1_qsv -preset slower -global_quality 24 -pix_fmt p010le") {
+		t.Fatalf("unexpected AV1 QSV Windows args: %v", argsAV1QSVWin)
+	}
+
+	argsAV1QSVLinux, err := BuildEncodeArgsWithDevice("in.mkv", "out.mkv", "av1_qsv", protocol.QualityCompact, sm8, "", "/dev/dri/renderD128")
+	if err != nil {
+		t.Fatalf("AV1 QSV Linux error: %v", err)
+	}
+	for _, want := range []string{
+		"-init_hw_device qsv=hw:/dev/dri/renderD128",
+		"-vf format=nv12,hwupload=extra_hw_frames=64",
+		"-c:v av1_qsv -preset faster -global_quality 34",
+	} {
+		if !containsSub(joinSlice(argsAV1QSVLinux), want) {
+			t.Fatalf("expected %q in AV1 QSV Linux args: %v", want, argsAV1QSVLinux)
+		}
+	}
+
+	// AV1 CPU (SVT-AV1)
+	argsAV1CPU, err := BuildEncodeArgsWithDevice("in.mkv", "out.mkv", "libsvtav1", protocol.QualityBalanced, sm, "", "")
+	if err != nil {
+		t.Fatalf("AV1 CPU error: %v", err)
+	}
+	if !containsSub(joinSlice(argsAV1CPU), "-c:v libsvtav1 -preset 6 -crf 30 -pix_fmt yuv420p10le") {
+		t.Fatalf("unexpected AV1 CPU args: %v", argsAV1CPU)
+	}
 }
 
 func TestParseProgressLine(t *testing.T) {

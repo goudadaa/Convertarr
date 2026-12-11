@@ -1,7 +1,14 @@
 import { useState, type FormEvent } from "react";
 import { FolderOpen, FolderSearch, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "../api";
-import type { Library, OutputMode, QualityTier, ScanStatusEvent } from "../types";
+import type {
+  Library,
+  LibraryPriority,
+  OutputMode,
+  QualityTier,
+  ScanStatusEvent,
+  TargetCodec,
+} from "../types";
 import { FolderBrowserModal } from "./FolderBrowserModal";
 import { Modal } from "./Modal";
 
@@ -28,6 +35,8 @@ const EMPTY_FORM: LibraryForm = {
   output_mode: "overwrite",
   destination_path: "",
   archive_path: "",
+  target_codec: "hevc",
+  priority: "normal",
   skip_if_already_hevc: true,
   min_bitrate_kbps: 0,
   min_savings_percent: 10.0,
@@ -66,6 +75,8 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
       output_mode: lib.output_mode,
       destination_path: lib.destination_path,
       archive_path: lib.archive_path,
+      target_codec: lib.target_codec || "hevc",
+      priority: lib.priority || "normal",
       skip_if_already_hevc: lib.skip_if_already_hevc,
       min_bitrate_kbps: lib.min_bitrate_kbps,
       min_savings_percent: lib.min_savings_percent,
@@ -216,6 +227,26 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
                   </div>
 
                   <div className="mt-4 flex flex-wrap gap-2 text-xs">
+                    <span
+                      className={`rounded-md px-2.5 py-1 font-semibold uppercase ${
+                        lib.target_codec === "av1"
+                          ? "bg-violet-500/20 text-violet-300"
+                          : "bg-slate-800 text-slate-200"
+                      }`}
+                    >
+                      {lib.target_codec === "av1" ? "AV1" : "H.265"}
+                    </span>
+                    {lib.priority && lib.priority !== "normal" && (
+                      <span
+                        className={`rounded-md px-2.5 py-1 font-semibold capitalize ${
+                          lib.priority === "high"
+                            ? "bg-amber-500/20 text-amber-300"
+                            : "bg-slate-800 text-slate-400"
+                        }`}
+                      >
+                        {lib.priority} priority
+                      </span>
+                    )}
                     <span className="rounded-md bg-indigo-500/15 px-2.5 py-1 font-medium capitalize text-indigo-300">
                       Mode: {lib.output_mode}
                     </span>
@@ -232,7 +263,7 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
                     )}
                     {lib.skip_if_already_hevc && (
                       <span className="rounded-md bg-slate-800 px-2.5 py-1 text-slate-300">
-                        Skip HEVC/AV1
+                        {lib.target_codec === "av1" ? "Skip AV1" : "Skip HEVC/AV1"}
                       </span>
                     )}
                   </div>
@@ -298,9 +329,39 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
                 }
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
               >
-                <option value="high_fidelity">High Fidelity (CQ22 / QSV21 / CRF20)</option>
-                <option value="balanced">Balanced (CQ26 / QSV25 / CRF24)</option>
-                <option value="compact">Compact (CQ30 / QSV29 / CRF28)</option>
+                <option value="high_fidelity">High Fidelity (High Quality)</option>
+                <option value="balanced">Balanced (Recommended)</option>
+                <option value="compact">Compact (Smallest Size)</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-300">Target Codec</label>
+              <select
+                value={form.target_codec}
+                onChange={(e) =>
+                  setForm({ ...form, target_codec: e.target.value as TargetCodec })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              >
+                <option value="hevc">HEVC (H.265)</option>
+                <option value="av1">AV1 (RTX 40-series / Arc / SVT-AV1)</option>
+              </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-300">Queue Priority</label>
+              <select
+                value={form.priority}
+                onChange={(e) =>
+                  setForm({ ...form, priority: e.target.value as LibraryPriority })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+              >
+                <option value="high">High (Claim First)</option>
+                <option value="normal">Normal</option>
+                <option value="low">Low (Background)</option>
               </select>
             </div>
           </div>
@@ -489,7 +550,9 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
                 }
                 className="h-4 w-4 rounded border-slate-600 bg-slate-950"
               />
-              <span>Skip if already HEVC / AV1</span>
+              <span>
+                {form.target_codec === "av1" ? "Skip if already AV1" : "Skip if already HEVC / AV1"}
+              </span>
             </label>
             <label className="flex items-center gap-2 text-xs text-slate-300">
               <input

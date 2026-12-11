@@ -8,8 +8,10 @@ import type {
   Job,
   Library,
   Node,
+  NodeRoutingRules,
   PathMapping,
   PendingPair,
+  QueueSortOrder,
   UpdateStatus,
 } from "./types";
 
@@ -81,6 +83,7 @@ export const api = {
       capabilities: Capabilities;
       courtesy_rules: CourtesyRules;
       path_mappings: PathMapping[];
+      routing_rules: NodeRoutingRules;
     }
   ) =>
     request<Node>(`/api/nodes/${encodeURIComponent(id)}`, {
@@ -106,6 +109,12 @@ export const api = {
     request<ClusterPauseState>("/api/cluster/pause", {
       method: "PUT",
       body: JSON.stringify({ paused, duration_minutes: durationMinutes }),
+    }),
+  getQueueOrder: () => request<{ order: QueueSortOrder }>("/api/queue/order"),
+  setQueueOrder: (order: QueueSortOrder) =>
+    request<{ order: QueueSortOrder }>("/api/queue/order", {
+      method: "PUT",
+      body: JSON.stringify({ order }),
     }),
 
   getUpdates: () => request<UpdateStatus>("/api/updates"),

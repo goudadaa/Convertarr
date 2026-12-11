@@ -1,6 +1,10 @@
 package database
 
-import "database/sql"
+import (
+	"database/sql"
+	"fmt"
+	"strings"
+)
 
 func migrate(db *sql.DB) error {
 	stmts := []string{
@@ -15,6 +19,8 @@ func migrate(db *sql.DB) error {
 			output_mode TEXT NOT NULL DEFAULT 'overwrite',
 			destination_path TEXT NOT NULL DEFAULT '',
 			archive_path TEXT NOT NULL DEFAULT '',
+			target_codec TEXT NOT NULL DEFAULT 'hevc',
+			priority TEXT NOT NULL DEFAULT 'normal',
 			skip_if_already_hevc INTEGER NOT NULL DEFAULT 1,
 			min_bitrate_kbps INTEGER NOT NULL DEFAULT 0,
 			min_savings_percent REAL NOT NULL DEFAULT 10.0,
@@ -35,6 +41,7 @@ func migrate(db *sql.DB) error {
 			capabilities_json TEXT NOT NULL,
 			courtesy_rules_json TEXT NOT NULL,
 			path_mappings_json TEXT NOT NULL DEFAULT '[]',
+			routing_rules_json TEXT NOT NULL DEFAULT '{}',
 			status TEXT NOT NULL DEFAULT 'online',
 			pause_reason TEXT NOT NULL DEFAULT '',
 			last_heartbeat DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -51,6 +58,7 @@ func migrate(db *sql.DB) error {
 			output_mtime INTEGER NOT NULL DEFAULT 0,
 			source_codec TEXT NOT NULL DEFAULT '',
 			source_bitrate_kbps INTEGER NOT NULL DEFAULT 0,
+			video_height INTEGER NOT NULL DEFAULT 0,
 			duration_sec REAL NOT NULL DEFAULT 0,
 			stream_map_json TEXT NOT NULL DEFAULT '{}',
 			status TEXT NOT NULL DEFAULT 'pending',
@@ -79,5 +87,51 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+
+	additions := []struct {
+		table string
+		col   string
+		ddl   string
+	}{
+		{"libraries", "target_codec", `target_codec TEXT NOT NULL DEFAULT 'hevc'`},
+		{"libraries", "priority", `priority TEXT NOT NULL DEFAULT 'normal'`},
+		{"nodes", "routing_rules_json", `routing_rules_json TEXT NOT NULL DEFAULT '{}'`},
+		{"jobs", "video_height", `video_height INTEGER NOT NULL DEFAULT 0`},
+	}
+	for _, add := range additions {
+		if err := addColumnIfMissing(db, add.table, add.col, add.ddl); err != nil {
+			return err
+		}
+	}
 	return nil
+}
+
+func addColumnIfMissing(db *sql.DB, table, col, ddl string) error {
+	rows, err := db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			ctype     string
+			notnull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dfltValue, &pk); err != nil {
+			return err
+		}
+		if strings.EqualFold(name, col) {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s`, table, ddl))
+	return err
 }

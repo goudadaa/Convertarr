@@ -181,6 +181,7 @@ func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 					Capabilities:  node.Capabilities,
 					CourtesyRules: node.CourtesyRules,
 					PathMappings:  node.PathMappings,
+					RoutingRules:  node.RoutingRules,
 					Paused:        paused,
 					PauseReason:   pauseReason,
 				},
@@ -306,12 +307,13 @@ func (h *Hub) sendSnapshot(client *wsClient[protocol.UIWSMessage]) {
 		pendingPairs = h.pairing.ListPending()
 	}
 	h.sendToUI(client, protocol.UIWSMessage{
-		Type:         "snapshot",
-		ActiveJobs:   activeJobs,
-		Nodes:        nodes,
-		Stats:        stats,
-		PendingPairs: pendingPairs,
-		ClusterPause: h.clusterPauseState(),
+		Type:           "snapshot",
+		ActiveJobs:     activeJobs,
+		Nodes:          nodes,
+		Stats:          stats,
+		PendingPairs:   pendingPairs,
+		ClusterPause:   h.clusterPauseState(),
+		QueueSortOrder: h.repo.GetQueueSortOrder(),
 	})
 }
 
@@ -416,6 +418,13 @@ func (h *Hub) EmitClusterPause(st protocol.ClusterPauseState) {
 	})
 }
 
+func (h *Hub) EmitQueueOrder(order protocol.QueueSortOrder) {
+	h.broadcastUI(protocol.UIWSMessage{
+		Type:           "queue_order",
+		QueueSortOrder: order,
+	})
+}
+
 func (h *Hub) UpdateNodeStorage(nodeID string, st *protocol.NodeStorage) {
 	if nodeID == "" || st == nil {
 		return
@@ -449,6 +458,7 @@ func (h *Hub) PushNodeConfig(node *protocol.Node) {
 			Capabilities:  node.Capabilities,
 			CourtesyRules: node.CourtesyRules,
 			PathMappings:  node.PathMappings,
+			RoutingRules:  node.RoutingRules,
 			Paused:        paused,
 			PauseReason:   pauseReason,
 		},

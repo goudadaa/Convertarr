@@ -1,5 +1,8 @@
 export type OutputMode = "overwrite" | "mirror" | "archive";
 export type QualityTier = "high_fidelity" | "balanced" | "compact";
+export type TargetCodec = "hevc" | "av1";
+export type LibraryPriority = "high" | "normal" | "low";
+export type QueueSortOrder = "fifo" | "largest" | "smallest" | "newest";
 export type JobStatus =
   | "pending"
   | "assigned"
@@ -16,8 +19,17 @@ export interface Capabilities {
   nvenc: boolean;
   qsv: boolean;
   cpu: boolean;
+  av1_nvenc?: boolean;
+  av1_qsv?: boolean;
+  av1_cpu?: boolean;
   max_concurrent_gpu: number;
   max_concurrent_cpu: number;
+}
+
+export interface NodeRoutingRules {
+  allowed_library_ids: number[];
+  max_resolution_height: number;
+  disabled_encoders: string[];
 }
 
 export interface CourtesyRules {
@@ -60,6 +72,8 @@ export interface Library {
   output_mode: OutputMode;
   destination_path: string;
   archive_path: string;
+  target_codec: TargetCodec;
+  priority: LibraryPriority;
   skip_if_already_hevc: boolean;
   min_bitrate_kbps: number;
   min_savings_percent: number;
@@ -84,6 +98,7 @@ export interface Job {
   output_mtime: number;
   source_codec: string;
   source_bitrate_kbps: number;
+  video_height: number;
   duration_sec: number;
   stream_map: StreamMap;
   status: JobStatus;
@@ -120,6 +135,7 @@ export interface Node {
   capabilities: Capabilities;
   courtesy_rules: CourtesyRules;
   path_mappings: PathMapping[];
+  routing_rules: NodeRoutingRules;
   status: NodeStatus;
   pause_reason: string;
   manual_paused?: boolean;
@@ -231,7 +247,8 @@ export interface UIWSMessage {
     | "pair_request"
     | "pair_resolved"
     | "update_status"
-    | "cluster_pause";
+    | "cluster_pause"
+    | "queue_order";
   job?: Job;
   job_id?: number;
   node?: Node;
@@ -245,4 +262,5 @@ export interface UIWSMessage {
   pair_id?: string;
   update_status?: UpdateStatus;
   cluster_pause?: ClusterPauseState;
+  queue_sort_order?: QueueSortOrder;
 }

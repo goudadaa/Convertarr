@@ -20,6 +20,33 @@ const (
 	QualityCompact      QualityTier = "compact"
 )
 
+// TargetCodec defines the target output video codec for a library.
+type TargetCodec string
+
+const (
+	TargetCodecHEVC TargetCodec = "hevc"
+	TargetCodecAV1  TargetCodec = "av1"
+)
+
+// LibraryPriority controls claim ordering precedence between libraries.
+type LibraryPriority string
+
+const (
+	PriorityHigh   LibraryPriority = "high"
+	PriorityNormal LibraryPriority = "normal"
+	PriorityLow    LibraryPriority = "low"
+)
+
+// QueueSortOrder controls claim and queue display order within a priority tier.
+type QueueSortOrder string
+
+const (
+	QueueOrderFIFO     QueueSortOrder = "fifo"
+	QueueOrderLargest  QueueSortOrder = "largest"
+	QueueOrderSmallest QueueSortOrder = "smallest"
+	QueueOrderNewest   QueueSortOrder = "newest"
+)
+
 // JobStatus represents the lifecycle state of a transcode job.
 type JobStatus string
 
@@ -49,8 +76,18 @@ type Capabilities struct {
 	NVENC            bool `json:"nvenc"`
 	QSV              bool `json:"qsv"`
 	CPU              bool `json:"cpu"`
+	AV1NVENC         bool `json:"av1_nvenc,omitempty"`
+	AV1QSV           bool `json:"av1_qsv,omitempty"`
+	AV1CPU           bool `json:"av1_cpu,omitempty"`
 	MaxConcurrentGPU int  `json:"max_concurrent_gpu"`
 	MaxConcurrentCPU int  `json:"max_concurrent_cpu"`
+}
+
+// NodeRoutingRules restricts which libraries, resolutions, and encoders a worker node accepts.
+type NodeRoutingRules struct {
+	AllowedLibraryIDs   []int64  `json:"allowed_library_ids"`
+	MaxResolutionHeight int      `json:"max_resolution_height"` // 0 = unlimited, 1080, 2160
+	DisabledEncoders    []string `json:"disabled_encoders"`
 }
 
 // CourtesyRules governs automatic encoding pauses on desktop nodes.
@@ -92,23 +129,25 @@ type StreamMap struct {
 
 // Library represents a watched media directory and its transcode policy.
 type Library struct {
-	ID                 int64       `json:"id"`
-	Name               string      `json:"name"`
-	SourcePath         string      `json:"source_path"`
-	OutputMode         OutputMode  `json:"output_mode"`
-	DestinationPath    string      `json:"destination_path"`
-	ArchivePath        string      `json:"archive_path"`
-	SkipIfAlreadyHEVC  bool        `json:"skip_if_already_hevc"`
-	MinBitrateKbps     int         `json:"min_bitrate_kbps"`
-	MinSavingsPercent  float64     `json:"min_savings_percent"`
-	QualityTier        QualityTier `json:"quality_tier"`
-	KeepLanguages      []string    `json:"keep_languages"`
-	KeepDefaultAudio   bool        `json:"keep_default_audio"`
-	KeepForcedSubs     bool        `json:"keep_forced_subs"`
-	ExtraFFmpegArgs    string      `json:"extra_ffmpeg_args"`
-	Enabled            bool        `json:"enabled"`
-	CreatedAt          time.Time   `json:"created_at"`
-	UpdatedAt          time.Time   `json:"updated_at"`
+	ID                 int64           `json:"id"`
+	Name               string          `json:"name"`
+	SourcePath         string          `json:"source_path"`
+	OutputMode         OutputMode      `json:"output_mode"`
+	DestinationPath    string          `json:"destination_path"`
+	ArchivePath        string          `json:"archive_path"`
+	TargetCodec        TargetCodec     `json:"target_codec"`
+	Priority           LibraryPriority `json:"priority"`
+	SkipIfAlreadyHEVC  bool            `json:"skip_if_already_hevc"`
+	MinBitrateKbps     int             `json:"min_bitrate_kbps"`
+	MinSavingsPercent  float64         `json:"min_savings_percent"`
+	QualityTier        QualityTier     `json:"quality_tier"`
+	KeepLanguages      []string        `json:"keep_languages"`
+	KeepDefaultAudio   bool            `json:"keep_default_audio"`
+	KeepForcedSubs     bool            `json:"keep_forced_subs"`
+	ExtraFFmpegArgs    string          `json:"extra_ffmpeg_args"`
+	Enabled            bool            `json:"enabled"`
+	CreatedAt          time.Time       `json:"created_at"`
+	UpdatedAt          time.Time       `json:"updated_at"`
 }
 
 // Job represents a single media file transcode record.
@@ -123,6 +162,7 @@ type Job struct {
 	OutputMtime        int64     `json:"output_mtime"`
 	SourceCodec        string    `json:"source_codec"`
 	SourceBitrateKbps  int       `json:"source_bitrate_kbps"`
+	VideoHeight        int       `json:"video_height"`
 	DurationSec        float64   `json:"duration_sec"`
 	StreamMap          StreamMap `json:"stream_map"`
 	Status             JobStatus `json:"status"`
@@ -158,9 +198,10 @@ type Node struct {
 	Name            string        `json:"name"`
 	OS              string        `json:"os"`
 	Arch            string        `json:"arch"`
-	Capabilities    Capabilities  `json:"capabilities"`
-	CourtesyRules   CourtesyRules `json:"courtesy_rules"`
-	PathMappings    []PathMapping `json:"path_mappings"`
+	Capabilities    Capabilities     `json:"capabilities"`
+	CourtesyRules   CourtesyRules    `json:"courtesy_rules"`
+	PathMappings    []PathMapping    `json:"path_mappings"`
+	RoutingRules    NodeRoutingRules `json:"routing_rules"`
 	Status          NodeStatus    `json:"status"`
 	PauseReason     string        `json:"pause_reason"`
 	ManualPaused    bool          `json:"manual_paused,omitempty"`
@@ -179,14 +220,17 @@ type Node struct {
 
 // ClaimRequest is sent by a worker node requesting the next pending job.
 type ClaimRequest struct {
-	Encoder string       `json:"encoder"`
-	Storage *NodeStorage `json:"storage,omitempty"`
+	Encoder  string       `json:"encoder"`
+	Encoders []string     `json:"encoders,omitempty"`
+	Storage  *NodeStorage `json:"storage,omitempty"`
 }
 
 // ClaimResponse returns the claimed job and the library encoding settings needed to process it.
 type ClaimResponse struct {
 	Job               Job         `json:"job"`
 	SourceFullPath    string      `json:"source_full_path"`
+	Encoder           string      `json:"encoder,omitempty"`
+	TargetCodec       TargetCodec `json:"target_codec,omitempty"`
 	QualityTier       QualityTier `json:"quality_tier"`
 	MinSavingsPercent float64     `json:"min_savings_percent"`
 	ExtraFFmpegArgs   string      `json:"extra_ffmpeg_args"`
@@ -204,11 +248,12 @@ type FailReport struct {
 
 // NodeConfigUpdate pushes authoritative configuration from Controller to Node.
 type NodeConfigUpdate struct {
-	Capabilities  Capabilities  `json:"capabilities"`
-	CourtesyRules CourtesyRules `json:"courtesy_rules"`
-	PathMappings  []PathMapping `json:"path_mappings"`
-	Paused        bool          `json:"paused"`
-	PauseReason   string        `json:"pause_reason,omitempty"`
+	Capabilities  Capabilities     `json:"capabilities"`
+	CourtesyRules CourtesyRules    `json:"courtesy_rules"`
+	PathMappings  []PathMapping    `json:"path_mappings"`
+	RoutingRules  NodeRoutingRules `json:"routing_rules"`
+	Paused        bool             `json:"paused"`
+	PauseReason   string           `json:"pause_reason,omitempty"`
 }
 
 // ClusterPauseState represents cluster-wide encoding pause state and optional auto-resume time.
@@ -328,18 +373,19 @@ type PendingPair struct {
 
 // UIWSMessage is broadcast to connected browser clients on /ws/ui.
 type UIWSMessage struct {
-	Type         string             `json:"type"` // snapshot, job_update, node_update, stats_update, scan_status, pair_request, pair_resolved, update_status, cluster_pause
-	Job          *Job               `json:"job,omitempty"`
-	JobID        int64              `json:"job_id,omitempty"`
-	Node         *Node              `json:"node,omitempty"`
-	NodeID       string             `json:"node_id,omitempty"`
-	Stats        *DashboardStats    `json:"stats,omitempty"`
-	ScanStatus   *ScanStatusEvent   `json:"scan_status,omitempty"`
-	ActiveJobs   []Job              `json:"active_jobs,omitempty"`
-	Nodes        []Node             `json:"nodes,omitempty"`
-	PendingPairs []PendingPair      `json:"pending_pairs,omitempty"`
-	Pair         *PendingPair       `json:"pair,omitempty"`
-	PairID       string             `json:"pair_id,omitempty"`
-	UpdateStatus *UpdateStatus      `json:"update_status,omitempty"`
-	ClusterPause *ClusterPauseState `json:"cluster_pause,omitempty"`
+	Type           string             `json:"type"` // snapshot, job_update, node_update, stats_update, scan_status, pair_request, pair_resolved, update_status, cluster_pause, queue_order
+	Job            *Job               `json:"job,omitempty"`
+	JobID          int64              `json:"job_id,omitempty"`
+	Node           *Node              `json:"node,omitempty"`
+	NodeID         string             `json:"node_id,omitempty"`
+	Stats          *DashboardStats    `json:"stats,omitempty"`
+	ScanStatus     *ScanStatusEvent   `json:"scan_status,omitempty"`
+	ActiveJobs     []Job              `json:"active_jobs,omitempty"`
+	Nodes          []Node             `json:"nodes,omitempty"`
+	PendingPairs   []PendingPair      `json:"pending_pairs,omitempty"`
+	Pair           *PendingPair       `json:"pair,omitempty"`
+	PairID         string             `json:"pair_id,omitempty"`
+	UpdateStatus   *UpdateStatus      `json:"update_status,omitempty"`
+	ClusterPause   *ClusterPauseState `json:"cluster_pause,omitempty"`
+	QueueSortOrder QueueSortOrder     `json:"queue_sort_order,omitempty"`
 }

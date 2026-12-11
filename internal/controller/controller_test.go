@@ -604,3 +604,59 @@ func TestClusterAndNodePauseLifecycle(t *testing.T) {
 	}
 }
 
+func TestQueueOrderEndpoint(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := database.NewRepository(db)
+	hub := NewHub(repo)
+	sc := scanner.NewScanner(repo, hub)
+	srv := NewServer(repo, hub, sc, "order-secret", "")
+	defer srv.pauseMgr.Stop()
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Default is fifo
+	r, err := http.Get(ts.URL + "/api/queue/order")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Order protocol.QueueSortOrder `json:"order"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&got)
+	r.Body.Close()
+	if got.Order != protocol.QueueOrderFIFO {
+		t.Fatalf("expected default queue order fifo, got %q", got.Order)
+	}
+
+	// Update to largest
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/queue/order", strings.NewReader(`{"order":"largest"}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = json.NewDecoder(putResp.Body).Decode(&got)
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK || got.Order != protocol.QueueOrderLargest {
+		t.Fatalf("expected 200 and largest, got %d %+v", putResp.StatusCode, got)
+	}
+
+	// Invalid value returns 400
+	badReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/queue/order", strings.NewReader(`{"order":"random"}`))
+	badReq.Header.Set("Content-Type", "application/json")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid queue order, got %d", badResp.StatusCode)
+	}
+}
+

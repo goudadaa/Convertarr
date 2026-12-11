@@ -18,13 +18,16 @@ import type {
   Capabilities,
   ClusterPauseState,
   CourtesyRules,
+  Library,
   Node,
+  NodeRoutingRules,
   PathMapping,
   UpdateStatus,
 } from "../types";
 
 interface NodesViewProps {
   nodes: Node[];
+  libraries: Library[];
   updateStatus: UpdateStatus | null;
   clusterPause: ClusterPauseState;
   onRefresh: () => void;
@@ -33,8 +36,17 @@ interface NodesViewProps {
 
 const PROCESS_PRESETS = ["valorant", "steam", "cyberpunk", "diablo", "obs64", "blender"];
 
+function normalizeRouting(r?: NodeRoutingRules): NodeRoutingRules {
+  return {
+    allowed_library_ids: [...(r?.allowed_library_ids || [])],
+    max_resolution_height: r?.max_resolution_height || 0,
+    disabled_encoders: [...(r?.disabled_encoders || [])],
+  };
+}
+
 export function NodesView({
   nodes,
+  libraries,
   updateStatus,
   clusterPause,
   onRefresh,
@@ -97,6 +109,7 @@ export function NodesView({
             <NodeCard
               key={node.id}
               node={node}
+              libraries={libraries}
               clusterPause={clusterPause}
               expanded={expandedId === node.id}
               onToggle={() => setExpandedId(expandedId === node.id ? null : node.id)}
@@ -111,12 +124,14 @@ export function NodesView({
 
 function NodeCard({
   node,
+  libraries,
   clusterPause,
   expanded,
   onToggle,
   onSaved,
 }: {
   node: Node;
+  libraries: Library[];
   clusterPause: ClusterPauseState;
   expanded: boolean;
   onToggle: () => void;
@@ -125,6 +140,7 @@ function NodeCard({
   const [caps, setCaps] = useState<Capabilities>(node.capabilities);
   const [rules, setRules] = useState<CourtesyRules>(node.courtesy_rules);
   const [mappings, setMappings] = useState<PathMapping[]>(node.path_mappings || []);
+  const [routing, setRouting] = useState<NodeRoutingRules>(() => normalizeRouting(node.routing_rules));
   const [procInput, setProcInput] = useState("");
   const [saving, setSaving] = useState(false);
   const [pausing, setPausing] = useState(false);
@@ -134,6 +150,7 @@ function NodeCard({
     setCaps(node.capabilities);
     setRules(node.courtesy_rules);
     setMappings(node.path_mappings || []);
+    setRouting(normalizeRouting(node.routing_rules));
     setMsg("");
   };
 
@@ -161,6 +178,7 @@ function NodeCard({
         capabilities: caps,
         courtesy_rules: rules,
         path_mappings: mappings.filter((m) => m.controller_prefix.trim() && m.node_prefix.trim()),
+        routing_rules: routing,
       });
       setMsg("Saved & pushed to node");
       onSaved();
@@ -237,14 +255,39 @@ function NodeCard({
                   NVENC
                 </span>
               )}
+              {node.capabilities.av1_nvenc && (
+                <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] font-semibold text-emerald-200 ring-1 ring-emerald-500/30">
+                  AV1 NVENC
+                </span>
+              )}
               {node.capabilities.qsv && (
                 <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[11px] font-semibold text-sky-300">
                   QSV
                 </span>
               )}
+              {node.capabilities.av1_qsv && (
+                <span className="rounded bg-sky-500/20 px-2 py-0.5 text-[11px] font-semibold text-sky-200 ring-1 ring-sky-500/30">
+                  AV1 QSV
+                </span>
+              )}
               {node.capabilities.cpu && (
                 <span className="rounded bg-slate-700/70 px-2 py-0.5 text-[11px] font-semibold text-slate-200">
                   CPU
+                </span>
+              )}
+              {node.capabilities.av1_cpu && (
+                <span className="rounded bg-violet-500/15 px-2 py-0.5 text-[11px] font-semibold text-violet-300">
+                  SVT-AV1
+                </span>
+              )}
+              {(node.routing_rules?.max_resolution_height || 0) > 0 && (
+                <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                  Max {node.routing_rules.max_resolution_height >= 2160 ? "4K" : `${node.routing_rules.max_resolution_height}p`}
+                </span>
+              )}
+              {(node.routing_rules?.allowed_library_ids?.length || 0) > 0 && (
+                <span className="rounded bg-indigo-500/15 px-2 py-0.5 text-[10px] font-medium text-indigo-300">
+                  {node.routing_rules.allowed_library_ids.length} Libs
                 </span>
               )}
             </div>
@@ -560,6 +603,104 @@ function NodeCard({
                   + {preset}
                 </button>
               ))}
+            </div>
+          </div>
+
+          {/* Routing & Affinity */}
+          <div className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+            <h4 className="text-xs font-semibold tracking-wider text-slate-300 uppercase">
+              Routing &amp; Library Affinity
+            </h4>
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">Max Video Resolution</label>
+                <select
+                  value={routing.max_resolution_height}
+                  onChange={(e) =>
+                    setRouting({
+                      ...routing,
+                      max_resolution_height: Number(e.target.value) || 0,
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100"
+                >
+                  <option value={0}>Unlimited (All resolutions)</option>
+                  <option value={2160}>Up to 4K (2160p)</option>
+                  <option value={1080}>Up to 1080p</option>
+                </select>
+              </div>
+              <div>
+                <span className="mb-1.5 block text-xs text-slate-400">
+                  Allowed Libraries (unchecked = all libraries)
+                </span>
+                {libraries.length === 0 ? (
+                  <p className="text-xs text-slate-500">No libraries configured yet.</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2.5">
+                    {libraries.map((lib) => {
+                      const checked = routing.allowed_library_ids.includes(lib.id);
+                      return (
+                        <label
+                          key={lib.id}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1 text-xs text-slate-200"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              const next = checked
+                                ? routing.allowed_library_ids.filter((id) => id !== lib.id)
+                                : [...routing.allowed_library_ids, lib.id];
+                              setRouting({ ...routing, allowed_library_ids: next });
+                            }}
+                            className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950"
+                          />
+                          <span>{lib.name}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div>
+              <span className="mb-1.5 block text-xs text-slate-400">
+                Enabled Encoders (uncheck to keep this node off specific codecs)
+              </span>
+              <div className="flex flex-wrap gap-2.5">
+                {[
+                  { key: "hevc_nvenc", label: "HEVC NVENC", detected: node.capabilities.nvenc },
+                  { key: "av1_nvenc", label: "AV1 NVENC", detected: !!node.capabilities.av1_nvenc },
+                  { key: "hevc_qsv", label: "HEVC QSV", detected: node.capabilities.qsv },
+                  { key: "av1_qsv", label: "AV1 QSV", detected: !!node.capabilities.av1_qsv },
+                  { key: "libx265", label: "CPU libx265 (HEVC)", detected: node.capabilities.cpu },
+                  { key: "libsvtav1", label: "CPU SVT-AV1", detected: !!node.capabilities.av1_cpu },
+                ]
+                  .filter((e) => e.detected)
+                  .map((enc) => {
+                    const enabled = !routing.disabled_encoders.includes(enc.key);
+                    return (
+                      <label
+                        key={enc.key}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1 text-xs text-slate-200"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={enabled}
+                          onChange={() => {
+                            const next = enabled
+                              ? [...routing.disabled_encoders, enc.key]
+                              : routing.disabled_encoders.filter((k) => k !== enc.key);
+                            setRouting({ ...routing, disabled_encoders: next });
+                          }}
+                          className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950"
+                        />
+                        <span>{enc.label}</span>
+                      </label>
+                    );
+                  })}
+              </div>
             </div>
           </div>
 

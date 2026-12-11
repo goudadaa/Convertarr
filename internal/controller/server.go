@@ -147,6 +147,9 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/jobs/{id}/override-skip", s.auth.RequireUIAuth(s.handleOverrideSkipJob))
 	mux.HandleFunc("DELETE /api/jobs/{id}", s.auth.RequireUIAuth(s.handleDeleteJob))
 
+	mux.HandleFunc("GET /api/queue/order", s.auth.RequireUIAuth(s.handleGetQueueOrder))
+	mux.HandleFunc("PUT /api/queue/order", s.auth.RequireUIAuth(s.handleSetQueueOrder))
+
 	// Worker Node APIs (API key required)
 	mux.HandleFunc("POST /api/nodes/{id}/claim", s.auth.RequireNodeAuth(s.handleClaimJob))
 	mux.HandleFunc("GET /api/jobs/{id}/source", s.auth.RequireNodeAuth(s.handleDownloadSource))
@@ -370,15 +373,16 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var req struct {
-		Capabilities  protocol.Capabilities  `json:"capabilities"`
-		CourtesyRules protocol.CourtesyRules `json:"courtesy_rules"`
-		PathMappings  []protocol.PathMapping `json:"path_mappings"`
+		Capabilities  protocol.Capabilities     `json:"capabilities"`
+		CourtesyRules protocol.CourtesyRules    `json:"courtesy_rules"`
+		PathMappings  []protocol.PathMapping    `json:"path_mappings"`
+		RoutingRules  protocol.NodeRoutingRules `json:"routing_rules"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	node, err := s.repo.UpdateNodeConfig(id, req.Capabilities, req.CourtesyRules, req.PathMappings)
+	node, err := s.repo.UpdateNodeConfig(id, req.Capabilities, req.CourtesyRules, req.PathMappings, req.RoutingRules)
 	if err != nil {
 		if errors.Is(err, database.ErrNotFound) {
 			writeJSONError(w, http.StatusNotFound, "node not found")
@@ -691,7 +695,12 @@ func (s *Server) handleClaimJob(w http.ResponseWriter, r *http.Request) {
 		totalBytes = st.TotalBytes
 	}
 
-	job, lib, err := s.repo.ClaimNextPendingJob(nodeID, req.Encoder, freeBytes, totalBytes, node.PathMappings)
+	offered := req.Encoders
+	if len(offered) == 0 && strings.TrimSpace(req.Encoder) != "" {
+		offered = []string{strings.TrimSpace(req.Encoder)}
+	}
+
+	job, lib, selectedEnc, err := s.repo.ClaimNextPendingJob(nodeID, offered, freeBytes, totalBytes, node.PathMappings, node.RoutingRules)
 	if err != nil {
 		if errors.Is(err, database.ErrNoPendingJob) {
 			w.WriteHeader(http.StatusNoContent)
@@ -708,10 +717,37 @@ func (s *Server) handleClaimJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, protocol.ClaimResponse{
 		Job:               *job,
 		SourceFullPath:    sourceFullPath,
+		Encoder:           selectedEnc,
+		TargetCodec:       lib.TargetCodec,
 		QualityTier:       lib.QualityTier,
 		MinSavingsPercent: lib.MinSavingsPercent,
 		ExtraFFmpegArgs:   lib.ExtraFFmpegArgs,
 	})
+}
+
+func (s *Server) handleGetQueueOrder(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"order": s.repo.GetQueueSortOrder()})
+}
+
+func (s *Server) handleSetQueueOrder(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Order protocol.QueueSortOrder `json:"order"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	order := protocol.QueueSortOrder(strings.TrimSpace(strings.ToLower(string(req.Order))))
+	if !database.IsValidQueueSortOrder(order) {
+		writeJSONError(w, http.StatusBadRequest, "invalid queue order")
+		return
+	}
+	if err := s.repo.SetQueueSortOrder(order); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.EmitQueueOrder(order)
+	writeJSON(w, http.StatusOK, map[string]any{"order": order})
 }
 
 func (s *Server) handleDownloadSource(w http.ResponseWriter, r *http.Request) {
@@ -895,6 +931,22 @@ func validateLibraryInput(lib *protocol.Library) error {
 		}
 	default:
 		return errors.New("invalid output_mode")
+	}
+	switch lib.TargetCodec {
+	case "", protocol.TargetCodecHEVC, protocol.TargetCodecAV1:
+		if lib.TargetCodec == "" {
+			lib.TargetCodec = protocol.TargetCodecHEVC
+		}
+	default:
+		return errors.New("invalid target_codec")
+	}
+	switch lib.Priority {
+	case "", protocol.PriorityHigh, protocol.PriorityNormal, protocol.PriorityLow:
+		if lib.Priority == "" {
+			lib.Priority = protocol.PriorityNormal
+		}
+	default:
+		return errors.New("invalid priority")
 	}
 	switch lib.QualityTier {
 	case "", protocol.QualityBalanced, protocol.QualityHighFidelity, protocol.QualityCompact:

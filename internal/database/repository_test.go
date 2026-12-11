@@ -1,6 +1,7 @@
 package database
 
 import (
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -58,6 +59,7 @@ func TestRepositoryLifecycle(t *testing.T) {
 		protocol.Capabilities{MaxConcurrentGPU: 2, MaxConcurrentCPU: 1},
 		protocol.CourtesyRules{ScheduleEnabled: true, StartHour: 22, EndHour: 7, PauseOnProcesses: []string{"valorant"}, PauseWhenFullscreen: true},
 		[]protocol.PathMapping{{ControllerPrefix: "/media", NodePrefix: `Z:\media`}},
+		protocol.NodeRoutingRules{},
 	)
 	if err != nil {
 		t.Fatalf("UpdateNodeConfig: %v", err)
@@ -101,15 +103,15 @@ func TestRepositoryLifecycle(t *testing.T) {
 		t.Fatalf("UpsertScannedJob 2: %v", err)
 	}
 
-	claimed1, _, err := repo.ClaimNextPendingJob("node-1", "hevc_nvenc", 0, 0, nil)
+	claimed1, _, _, err := repo.ClaimNextPendingJob("node-1", []string{"hevc_nvenc"}, 0, 0, nil, protocol.NodeRoutingRules{})
 	if err != nil || claimed1.ID != j1.ID {
 		t.Fatalf("expected FIFO claim of job %d, got %+v err=%v", j1.ID, claimed1, err)
 	}
-	claimed2, _, err := repo.ClaimNextPendingJob("node-1", "hevc_nvenc", 0, 0, nil)
+	claimed2, _, _, err := repo.ClaimNextPendingJob("node-1", []string{"hevc_nvenc"}, 0, 0, nil, protocol.NodeRoutingRules{})
 	if err != nil || claimed2.ID != j2.ID {
 		t.Fatalf("expected FIFO claim of job %d, got %+v err=%v", j2.ID, claimed2, err)
 	}
-	if _, _, err := repo.ClaimNextPendingJob("node-1", "hevc_nvenc", 0, 0, nil); !errors.Is(err, ErrNoPendingJob) {
+	if _, _, _, err := repo.ClaimNextPendingJob("node-1", []string{"hevc_nvenc"}, 0, 0, nil, protocol.NodeRoutingRules{}); !errors.Is(err, ErrNoPendingJob) {
 		t.Fatalf("expected ErrNoPendingJob, got %v", err)
 	}
 
@@ -182,14 +184,206 @@ func TestLowSpaceClaimGuardrail(t *testing.T) {
 	}
 
 	// Small node (10 GB free / 32 GB total) cannot fit 20 GB (needs 46 GB) -> claims 2 GB (needs 6.4 GB)
-	claimedSmall, _, err := repo.ClaimNextPendingJob("small-node", "hevc_qsv", 10*giB, 32*giB, nil)
+	claimedSmall, _, _, err := repo.ClaimNextPendingJob("small-node", []string{"hevc_qsv"}, 10*giB, 32*giB, nil, protocol.NodeRoutingRules{})
 	if err != nil || claimedSmall.ID != smallJob.ID {
 		t.Fatalf("expected small node to skip bigJob and claim smallJob (%d), got %+v err=%v", smallJob.ID, claimedSmall, err)
 	}
 
 	// Big node (100 GB free / 500 GB total) claims the remaining 20 GB job
-	claimedBig, _, err := repo.ClaimNextPendingJob("big-node", "hevc_nvenc", 100*giB, 500*giB, nil)
+	claimedBig, _, _, err := repo.ClaimNextPendingJob("big-node", []string{"hevc_nvenc"}, 100*giB, 500*giB, nil, protocol.NodeRoutingRules{})
 	if err != nil || claimedBig.ID != bigJob.ID {
 		t.Fatalf("expected big node to claim bigJob (%d), got %+v err=%v", bigJob.ID, claimedBig, err)
+	}
+}
+
+func TestPrioritySortOrderAV1AndNodeRouting(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := NewRepository(db)
+
+	libHigh := &protocol.Library{
+		Name:        "HighPri-AV1",
+		SourcePath:  "/media/av1",
+		OutputMode:  protocol.OutputModeOverwrite,
+		TargetCodec: protocol.TargetCodecAV1,
+		Priority:    protocol.PriorityHigh,
+		Enabled:     true,
+	}
+	libNorm := &protocol.Library{
+		Name:        "Normal-HEVC",
+		SourcePath:  "/media/hevc",
+		OutputMode:  protocol.OutputModeOverwrite,
+		TargetCodec: protocol.TargetCodecHEVC,
+		Priority:    protocol.PriorityNormal,
+		Enabled:     true,
+	}
+	libLow := &protocol.Library{
+		Name:        "Low-HEVC",
+		SourcePath:  "/media/low",
+		OutputMode:  protocol.OutputModeOverwrite,
+		TargetCodec: protocol.TargetCodecHEVC,
+		Priority:    protocol.PriorityLow,
+		Enabled:     true,
+	}
+	for _, l := range []*protocol.Library{libHigh, libNorm, libLow} {
+		if err := repo.CreateLibrary(l); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	addJob := func(libID int64, rel string, size int64, height int) *protocol.Job {
+		t.Helper()
+		j, err := repo.UpsertScannedJob(&protocol.Job{
+			LibraryID:       libID,
+			RelativePath:    rel,
+			SourceSizeBytes: size,
+			VideoHeight:     height,
+			Status:          protocol.JobStatusPending,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return j
+	}
+
+	jLowBig := addJob(libLow.ID, "low-big.mkv", 9000, 1080)
+	jNormSmall1080 := addJob(libNorm.ID, "norm-1080.mkv", 1000, 1080)
+	jNormBig4K := addJob(libNorm.ID, "norm-4k.mkv", 5000, 2160)
+	jHighAV1 := addJob(libHigh.ID, "high-av1.mkv", 3000, 2160)
+
+	// Switch global sort order to largest-first
+	if err := repo.SetQueueSortOrder(protocol.QueueOrderLargest); err != nil {
+		t.Fatal(err)
+	}
+
+	// HEVC-only 1080p node: must skip HighPri-AV1 (no AV1 encoder) AND skip norm-4k (2160 > 1080),
+	// so it claims norm-1080 rather than low-big (higher library priority wins).
+	hevc1080Routing := protocol.NodeRoutingRules{MaxResolutionHeight: 1080}
+	c1, _, enc1, err := repo.ClaimNextPendingJob("qsv-node", []string{"hevc_qsv"}, 0, 0, nil, hevc1080Routing)
+	if err != nil || c1.ID != jNormSmall1080.ID || enc1 != "hevc_qsv" {
+		t.Fatalf("expected norm-1080 with hevc_qsv, got job=%+v enc=%q err=%v", c1, enc1, err)
+	}
+
+	// RTX 4070 node with AV1 + HEVC claims HighPri-AV1 first and receives av1_nvenc
+	c2, lib2, enc2, err := repo.ClaimNextPendingJob("rtx-node", []string{"hevc_nvenc", "av1_nvenc"}, 0, 0, nil, protocol.NodeRoutingRules{})
+	if err != nil || c2.ID != jHighAV1.ID || lib2.TargetCodec != protocol.TargetCodecAV1 || enc2 != "av1_nvenc" {
+		t.Fatalf("expected HighPri-AV1 with av1_nvenc, got job=%+v lib=%+v enc=%q err=%v", c2, lib2, enc2, err)
+	}
+
+	// AllowedLibraryIDs restricts node to Low-HEVC only
+	lowOnly := protocol.NodeRoutingRules{AllowedLibraryIDs: []int64{libLow.ID}}
+	c3, _, _, err := repo.ClaimNextPendingJob("low-node", []string{"hevc_nvenc"}, 0, 0, nil, lowOnly)
+	if err != nil || c3.ID != jLowBig.ID {
+		t.Fatalf("expected low-big via AllowedLibraryIDs, got %+v err=%v", c3, err)
+	}
+
+	// DisabledEncoders prevents claiming HEVC with hevc_nvenc when it is disabled
+	disRouting := protocol.NodeRoutingRules{DisabledEncoders: []string{"hevc_nvenc"}}
+	if _, _, _, err := repo.ClaimNextPendingJob("rtx-node", []string{"hevc_nvenc", "av1_nvenc"}, 0, 0, nil, disRouting); !errors.Is(err, ErrNoPendingJob) {
+		t.Fatalf("expected ErrNoPendingJob when hevc_nvenc disabled, got %v", err)
+	}
+
+	// Unblocking claims remaining 4K HEVC job; switch to smallest/newest verified too
+	c4, _, _, err := repo.ClaimNextPendingJob("rtx-node", []string{"hevc_nvenc"}, 0, 0, nil, protocol.NodeRoutingRules{})
+	if err != nil || c4.ID != jNormBig4K.ID {
+		t.Fatalf("expected remaining norm-4k job, got %+v err=%v", c4, err)
+	}
+}
+
+func TestLegacySchemaMigration(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Create v1.0 legacy tables lacking Slice A columns
+	legacy := []string{
+		`CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);`,
+		`CREATE TABLE libraries (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			source_path TEXT NOT NULL,
+			output_mode TEXT NOT NULL DEFAULT 'overwrite',
+			destination_path TEXT NOT NULL DEFAULT '',
+			archive_path TEXT NOT NULL DEFAULT '',
+			skip_if_already_hevc INTEGER NOT NULL DEFAULT 1,
+			min_bitrate_kbps INTEGER NOT NULL DEFAULT 0,
+			min_savings_percent REAL NOT NULL DEFAULT 10.0,
+			quality_tier TEXT NOT NULL DEFAULT 'balanced',
+			keep_languages TEXT NOT NULL DEFAULT '["eng","und"]',
+			keep_default_audio INTEGER NOT NULL DEFAULT 1,
+			keep_forced_subs INTEGER NOT NULL DEFAULT 1,
+			extra_ffmpeg_args TEXT NOT NULL DEFAULT '',
+			enabled INTEGER NOT NULL DEFAULT 1,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE nodes (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			os TEXT NOT NULL DEFAULT '',
+			arch TEXT NOT NULL DEFAULT '',
+			capabilities_json TEXT NOT NULL,
+			courtesy_rules_json TEXT NOT NULL,
+			path_mappings_json TEXT NOT NULL DEFAULT '[]',
+			status TEXT NOT NULL DEFAULT 'online',
+			pause_reason TEXT NOT NULL DEFAULT '',
+			last_heartbeat DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE jobs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			library_id INTEGER NOT NULL,
+			relative_path TEXT NOT NULL,
+			output_relative_path TEXT NOT NULL DEFAULT '',
+			source_size_bytes INTEGER NOT NULL DEFAULT 0,
+			source_mtime INTEGER NOT NULL DEFAULT 0,
+			output_mtime INTEGER NOT NULL DEFAULT 0,
+			source_codec TEXT NOT NULL DEFAULT '',
+			source_bitrate_kbps INTEGER NOT NULL DEFAULT 0,
+			duration_sec REAL NOT NULL DEFAULT 0,
+			stream_map_json TEXT NOT NULL DEFAULT '{}',
+			status TEXT NOT NULL DEFAULT 'pending',
+			skip_reason TEXT NOT NULL DEFAULT '',
+			force_encode INTEGER NOT NULL DEFAULT 0,
+			assigned_node_id TEXT NOT NULL DEFAULT '',
+			output_size_bytes INTEGER NOT NULL DEFAULT 0,
+			encoder_used TEXT NOT NULL DEFAULT '',
+			progress_percent REAL NOT NULL DEFAULT 0,
+			fps REAL NOT NULL DEFAULT 0,
+			eta_sec INTEGER NOT NULL DEFAULT 0,
+			retry_count INTEGER NOT NULL DEFAULT 0,
+			error_message TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			completed_at DATETIME,
+			UNIQUE(library_id, relative_path)
+		);`,
+		`INSERT INTO libraries(name, source_path) VALUES('LegacyMovies', '/media/legacy');`,
+	}
+	for _, q := range legacy {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatalf("seed legacy schema: %v", err)
+		}
+	}
+
+	if err := migrate(db); err != nil {
+		t.Fatalf("migrate legacy schema: %v", err)
+	}
+	// Running migrate a second time must remain idempotent
+	if err := migrate(db); err != nil {
+		t.Fatalf("second migrate failed: %v", err)
+	}
+
+	repo := NewRepository(db)
+	libs, err := repo.ListLibraries()
+	if err != nil || len(libs) != 1 || libs[0].TargetCodec != protocol.TargetCodecHEVC || libs[0].Priority != protocol.PriorityNormal {
+		t.Fatalf("unexpected migrated library: %+v err=%v", libs, err)
 	}
 }

@@ -63,6 +63,34 @@ func (r *Repository) GetOrCreateAPIKey() (string, bool, error) {
 	return key, true, nil
 }
 
+func IsValidQueueSortOrder(order protocol.QueueSortOrder) bool {
+	switch order {
+	case protocol.QueueOrderFIFO, protocol.QueueOrderLargest, protocol.QueueOrderSmallest, protocol.QueueOrderNewest:
+		return true
+	default:
+		return false
+	}
+}
+
+func (r *Repository) GetQueueSortOrder() protocol.QueueSortOrder {
+	val, err := r.GetSetting("queue_sort_order")
+	if err != nil {
+		return protocol.QueueOrderFIFO
+	}
+	order := protocol.QueueSortOrder(strings.TrimSpace(strings.ToLower(val)))
+	if !IsValidQueueSortOrder(order) {
+		return protocol.QueueOrderFIFO
+	}
+	return order
+}
+
+func (r *Repository) SetQueueSortOrder(order protocol.QueueSortOrder) error {
+	if !IsValidQueueSortOrder(order) {
+		order = protocol.QueueOrderFIFO
+	}
+	return r.SetSetting("queue_sort_order", string(order))
+}
+
 // --- Libraries ---
 
 func (r *Repository) CreateLibrary(lib *protocol.Library) error {
@@ -76,11 +104,13 @@ func (r *Repository) CreateLibrary(lib *protocol.Library) error {
 	res, err := r.db.Exec(`
 		INSERT INTO libraries (
 			name, source_path, output_mode, destination_path, archive_path,
+			target_codec, priority,
 			skip_if_already_hevc, min_bitrate_kbps, min_savings_percent, quality_tier,
 			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
+		string(lib.TargetCodec), string(lib.Priority),
 		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinSavingsPercent, string(lib.QualityTier),
 		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs), lib.ExtraFFmpegArgs, boolToInt(lib.Enabled),
 		now, now,
@@ -109,11 +139,13 @@ func (r *Repository) UpdateLibrary(lib *protocol.Library) error {
 	res, err := r.db.Exec(`
 		UPDATE libraries SET
 			name = ?, source_path = ?, output_mode = ?, destination_path = ?, archive_path = ?,
+			target_codec = ?, priority = ?,
 			skip_if_already_hevc = ?, min_bitrate_kbps = ?, min_savings_percent = ?, quality_tier = ?,
 			keep_languages = ?, keep_default_audio = ?, keep_forced_subs = ?, extra_ffmpeg_args = ?,
 			enabled = ?, updated_at = ?
 		WHERE id = ?`,
 		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
+		string(lib.TargetCodec), string(lib.Priority),
 		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinSavingsPercent, string(lib.QualityTier),
 		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs), lib.ExtraFFmpegArgs,
 		boolToInt(lib.Enabled), now, lib.ID,
@@ -144,6 +176,7 @@ func (r *Repository) DeleteLibrary(id int64) error {
 func (r *Repository) GetLibrary(id int64) (*protocol.Library, error) {
 	row := r.db.QueryRow(`
 		SELECT id, name, source_path, output_mode, destination_path, archive_path,
+			target_codec, priority,
 			skip_if_already_hevc, min_bitrate_kbps, min_savings_percent, quality_tier,
 			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
 			created_at, updated_at
@@ -158,6 +191,7 @@ func (r *Repository) GetLibrary(id int64) (*protocol.Library, error) {
 func (r *Repository) ListLibraries() ([]protocol.Library, error) {
 	rows, err := r.db.Query(`
 		SELECT id, name, source_path, output_mode, destination_path, archive_path,
+			target_codec, priority,
 			skip_if_already_hevc, min_bitrate_kbps, min_savings_percent, quality_tier,
 			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
 			created_at, updated_at
@@ -185,6 +219,12 @@ func normalizeLibraryDefaults(lib *protocol.Library) {
 	if lib.OutputMode == "" {
 		lib.OutputMode = protocol.OutputModeOverwrite
 	}
+	if lib.TargetCodec == "" {
+		lib.TargetCodec = protocol.TargetCodecHEVC
+	}
+	if lib.Priority == "" {
+		lib.Priority = protocol.PriorityNormal
+	}
 	if lib.QualityTier == "" {
 		lib.QualityTier = protocol.QualityBalanced
 	}
@@ -211,7 +251,7 @@ func (r *Repository) UpsertNodeRegistration(id, name, osName, arch string, detec
 	if existing == nil {
 		caps := detected
 		if caps.MaxConcurrentGPU == 0 && caps.MaxConcurrentCPU == 0 {
-			if caps.NVENC || caps.QSV {
+			if caps.NVENC || caps.QSV || caps.AV1NVENC || caps.AV1QSV {
 				caps.MaxConcurrentGPU = 1
 				caps.MaxConcurrentCPU = 0
 			} else {
@@ -227,17 +267,22 @@ func (r *Repository) UpsertNodeRegistration(id, name, osName, arch string, detec
 			PauseWhenFullscreen: false,
 		}
 		mappings := []protocol.PathMapping{}
+		routing := protocol.NodeRoutingRules{
+			AllowedLibraryIDs: []int64{},
+			DisabledEncoders:  []string{},
+		}
 
 		capsJSON, _ := json.Marshal(caps)
 		rulesJSON, _ := json.Marshal(rules)
 		mapJSON, _ := json.Marshal(mappings)
+		routingJSON, _ := json.Marshal(routing)
 
 		_, err = r.db.Exec(`
 			INSERT INTO nodes (
-				id, name, os, arch, capabilities_json, courtesy_rules_json, path_mappings_json,
+				id, name, os, arch, capabilities_json, courtesy_rules_json, path_mappings_json, routing_rules_json,
 				status, pause_reason, last_heartbeat, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
-			id, name, osName, arch, string(capsJSON), string(rulesJSON), string(mapJSON),
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
+			id, name, osName, arch, string(capsJSON), string(rulesJSON), string(mapJSON), string(routingJSON),
 			string(protocol.NodeStatusOnline), now, now, now,
 		)
 		if err != nil {
@@ -251,6 +296,9 @@ func (r *Repository) UpsertNodeRegistration(id, name, osName, arch string, detec
 	caps.NVENC = detected.NVENC
 	caps.QSV = detected.QSV
 	caps.CPU = detected.CPU
+	caps.AV1NVENC = detected.AV1NVENC
+	caps.AV1QSV = detected.AV1QSV
+	caps.AV1CPU = detected.AV1CPU
 	capsJSON, _ := json.Marshal(caps)
 
 	_, err = r.db.Exec(`
@@ -267,7 +315,7 @@ func (r *Repository) UpsertNodeRegistration(id, name, osName, arch string, detec
 	return r.GetNode(id)
 }
 
-func (r *Repository) UpdateNodeConfig(id string, caps protocol.Capabilities, rules protocol.CourtesyRules, mappings []protocol.PathMapping) (*protocol.Node, error) {
+func (r *Repository) UpdateNodeConfig(id string, caps protocol.Capabilities, rules protocol.CourtesyRules, mappings []protocol.PathMapping, routing protocol.NodeRoutingRules) (*protocol.Node, error) {
 	existing, err := r.GetNode(id)
 	if err != nil {
 		return nil, err
@@ -284,17 +332,27 @@ func (r *Repository) UpdateNodeConfig(id string, caps protocol.Capabilities, rul
 	if mappings == nil {
 		mappings = []protocol.PathMapping{}
 	}
+	if routing.AllowedLibraryIDs == nil {
+		routing.AllowedLibraryIDs = []int64{}
+	}
+	if routing.DisabledEncoders == nil {
+		routing.DisabledEncoders = []string{}
+	}
+	if routing.MaxResolutionHeight < 0 {
+		routing.MaxResolutionHeight = 0
+	}
 
 	capsJSON, _ := json.Marshal(mergedCaps)
 	rulesJSON, _ := json.Marshal(rules)
 	mapJSON, _ := json.Marshal(mappings)
+	routingJSON, _ := json.Marshal(routing)
 	now := time.Now().UTC()
 
 	_, err = r.db.Exec(`
 		UPDATE nodes SET
-			capabilities_json = ?, courtesy_rules_json = ?, path_mappings_json = ?, updated_at = ?
+			capabilities_json = ?, courtesy_rules_json = ?, path_mappings_json = ?, routing_rules_json = ?, updated_at = ?
 		WHERE id = ?`,
-		string(capsJSON), string(rulesJSON), string(mapJSON), now, id,
+		string(capsJSON), string(rulesJSON), string(mapJSON), string(routingJSON), now, id,
 	)
 	if err != nil {
 		return nil, err
@@ -354,7 +412,7 @@ func (r *Repository) DeleteNode(id string) error {
 
 func (r *Repository) GetNode(id string) (*protocol.Node, error) {
 	row := r.db.QueryRow(`
-		SELECT id, name, os, arch, capabilities_json, courtesy_rules_json, path_mappings_json,
+		SELECT id, name, os, arch, capabilities_json, courtesy_rules_json, path_mappings_json, routing_rules_json,
 			status, pause_reason, last_heartbeat, created_at, updated_at
 		FROM nodes WHERE id = ?`, id)
 	node, err := scanNode(row)
@@ -366,7 +424,7 @@ func (r *Repository) GetNode(id string) (*protocol.Node, error) {
 
 func (r *Repository) ListNodes() ([]protocol.Node, error) {
 	rows, err := r.db.Query(`
-		SELECT id, name, os, arch, capabilities_json, courtesy_rules_json, path_mappings_json,
+		SELECT id, name, os, arch, capabilities_json, courtesy_rules_json, path_mappings_json, routing_rules_json,
 			status, pause_reason, last_heartbeat, created_at, updated_at
 		FROM nodes ORDER BY name ASC, id ASC`)
 	if err != nil {
@@ -428,17 +486,18 @@ func (r *Repository) UpsertScannedJob(job *protocol.Job) (*protocol.Job, error) 
 	_, err = r.db.Exec(`
 		INSERT INTO jobs (
 			library_id, relative_path, output_relative_path, source_size_bytes, source_mtime,
-			source_codec, source_bitrate_kbps, duration_sec, stream_map_json,
+			source_codec, source_bitrate_kbps, video_height, duration_sec, stream_map_json,
 			status, skip_reason, force_encode, assigned_node_id, output_size_bytes,
 			encoder_used, progress_percent, fps, eta_sec, retry_count, error_message,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, '', 0, 0, 0, 0, '', ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, '', 0, 0, 0, 0, '', ?, ?)
 		ON CONFLICT(library_id, relative_path) DO UPDATE SET
 			output_relative_path = excluded.output_relative_path,
 			source_size_bytes = excluded.source_size_bytes,
 			source_mtime = excluded.source_mtime,
 			source_codec = excluded.source_codec,
 			source_bitrate_kbps = excluded.source_bitrate_kbps,
+			video_height = excluded.video_height,
 			duration_sec = excluded.duration_sec,
 			stream_map_json = excluded.stream_map_json,
 			status = excluded.status,
@@ -454,7 +513,7 @@ func (r *Repository) UpsertScannedJob(job *protocol.Job) (*protocol.Job, error) 
 			completed_at = NULL,
 			updated_at = excluded.updated_at`,
 		job.LibraryID, job.RelativePath, job.OutputRelativePath, job.SourceSizeBytes, job.SourceMtime,
-		job.SourceCodec, job.SourceBitrateKbps, job.DurationSec, string(smJSON),
+		job.SourceCodec, job.SourceBitrateKbps, job.VideoHeight, job.DurationSec, string(smJSON),
 		string(job.Status), job.SkipReason, boolToInt(job.ForceEncode), now, now,
 	)
 	if err != nil {
@@ -507,6 +566,19 @@ func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
 	}
 	offset := max(0, filter.Offset)
 
+	sortOrder := r.GetQueueSortOrder()
+	var pendingOrderExpr string
+	switch sortOrder {
+	case protocol.QueueOrderLargest:
+		pendingOrderExpr = `CASE WHEN j.status = 'pending' THEN -j.source_size_bytes ELSE 0 END ASC, CASE WHEN j.status = 'pending' THEN j.id ELSE 0 END ASC`
+	case protocol.QueueOrderSmallest:
+		pendingOrderExpr = `CASE WHEN j.status = 'pending' THEN j.source_size_bytes ELSE 0 END ASC, CASE WHEN j.status = 'pending' THEN j.id ELSE 0 END ASC`
+	case protocol.QueueOrderNewest:
+		pendingOrderExpr = `CASE WHEN j.status = 'pending' THEN j.created_at END DESC, CASE WHEN j.status = 'pending' THEN -j.id ELSE 0 END ASC`
+	default:
+		pendingOrderExpr = `CASE WHEN j.status = 'pending' THEN j.created_at END ASC, CASE WHEN j.status = 'pending' THEN j.id ELSE 0 END ASC`
+	}
+
 	query := jobSelectSQL + ` WHERE ` + whereClause + ` ORDER BY
 		CASE j.status
 			WHEN 'encoding' THEN 0
@@ -519,7 +591,9 @@ func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
 			WHEN 'completed' THEN 3
 			ELSE 4
 		END,
-		CASE WHEN j.status IN ('assigned','transferring','encoding','verifying','uploading','pending') THEN j.id ELSE 0 END ASC,
+		CASE WHEN j.status IN ('assigned','transferring','encoding','verifying','uploading') THEN j.id ELSE 0 END ASC,
+		CASE WHEN j.status = 'pending' THEN CASE COALESCE(l.priority,'normal') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END ELSE 0 END ASC,
+		` + pendingOrderExpr + `,
 		COALESCE(j.completed_at, j.updated_at) DESC, j.id DESC
 		LIMIT ? OFFSET ?`
 	queryArgs := append(append([]any{}, args...), limit, offset)
@@ -597,32 +671,105 @@ func hasPathMappingForSource(libSourcePath string, mappings []protocol.PathMappi
 	return false
 }
 
-// ClaimNextPendingJob atomically claims the oldest pending job in an enabled library (FIFO)
-// that fits within the node's reported scratch free space (if totalBytes > 0).
-func (r *Repository) ClaimNextPendingJob(nodeID, encoder string, freeBytes, totalBytes int64, mappings []protocol.PathMapping) (*protocol.Job, *protocol.Library, error) {
+func matchEncoderForTargetCodec(target protocol.TargetCodec, offered []string, disabled []string) string {
+	disabledSet := make(map[string]bool, len(disabled))
+	for _, enc := range disabled {
+		e := strings.ToLower(strings.TrimSpace(enc))
+		if e != "" {
+			disabledSet[e] = true
+		}
+	}
+
+	isAV1 := strings.EqualFold(string(target), string(protocol.TargetCodecAV1))
+	for _, raw := range offered {
+		enc := strings.ToLower(strings.TrimSpace(raw))
+		if enc == "" || disabledSet[enc] {
+			continue
+		}
+		if isAV1 {
+			switch enc {
+			case "av1_nvenc", "av1_qsv", "libsvtav1":
+				return enc
+			}
+		} else {
+			switch enc {
+			case "hevc_nvenc", "hevc_qsv", "libx265":
+				return enc
+			}
+		}
+	}
+	return ""
+}
+
+// ClaimNextPendingJob atomically claims the next eligible pending job in an enabled library
+// respecting library priority, global queue sort order, node routing rules, target codec support,
+// and scratch free-space limits.
+func (r *Repository) ClaimNextPendingJob(
+	nodeID string,
+	offeredEncoders []string,
+	freeBytes, totalBytes int64,
+	mappings []protocol.PathMapping,
+	routing protocol.NodeRoutingRules,
+) (*protocol.Job, *protocol.Library, string, error) {
+	if len(offeredEncoders) == 0 {
+		return nil, nil, "", ErrNoPendingJob
+	}
+
+	var allowedLibs map[int64]bool
+	if len(routing.AllowedLibraryIDs) > 0 {
+		allowedLibs = make(map[int64]bool, len(routing.AllowedLibraryIDs))
+		for _, id := range routing.AllowedLibraryIDs {
+			allowedLibs[id] = true
+		}
+	}
+
+	var orderClause string
+	switch r.GetQueueSortOrder() {
+	case protocol.QueueOrderLargest:
+		orderClause = "j.source_size_bytes DESC, j.id ASC"
+	case protocol.QueueOrderSmallest:
+		orderClause = "j.source_size_bytes ASC, j.id ASC"
+	case protocol.QueueOrderNewest:
+		orderClause = "j.created_at DESC, j.id DESC"
+	default:
+		orderClause = "j.created_at ASC, j.id ASC"
+	}
+
 	tx, err := r.db.Begin()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	defer tx.Rollback()
 
 	rows, err := tx.Query(`
-		SELECT j.id, j.source_size_bytes, l.source_path
+		SELECT j.id, j.library_id, j.source_size_bytes, l.source_path, l.target_codec, j.video_height
 		FROM jobs j
 		JOIN libraries l ON l.id = j.library_id
 		WHERE j.status = 'pending' AND l.enabled = 1
-		ORDER BY j.created_at ASC, j.id ASC`)
+		ORDER BY CASE COALESCE(l.priority,'normal') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END ASC, ` + orderClause)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 
 	var jobID int64
+	var selectedEncoder string
 	for rows.Next() {
-		var cid, srcSize int64
-		var srcPath string
-		if err := rows.Scan(&cid, &srcSize, &srcPath); err != nil {
+		var cid, libID, srcSize int64
+		var srcPath, targetCodec string
+		var videoHeight int
+		if err := rows.Scan(&cid, &libID, &srcSize, &srcPath, &targetCodec, &videoHeight); err != nil {
 			rows.Close()
-			return nil, nil, err
+			return nil, nil, "", err
+		}
+		if len(allowedLibs) > 0 && !allowedLibs[libID] {
+			continue
+		}
+		if routing.MaxResolutionHeight > 0 && videoHeight > routing.MaxResolutionHeight+16 {
+			continue
+		}
+		matched := matchEncoderForTargetCodec(protocol.TargetCodec(targetCodec), offeredEncoders, routing.DisabledEncoders)
+		if matched == "" {
+			continue
 		}
 		if totalBytes > 0 {
 			req := RequiredScratchBytes(srcSize, srcPath, mappings)
@@ -631,16 +778,17 @@ func (r *Repository) ClaimNextPendingJob(nodeID, encoder string, freeBytes, tota
 			}
 		}
 		jobID = cid
+		selectedEncoder = matched
 		break
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	rows.Close()
 
-	if jobID == 0 {
-		return nil, nil, ErrNoPendingJob
+	if jobID == 0 || selectedEncoder == "" {
+		return nil, nil, "", ErrNoPendingJob
 	}
 
 	now := time.Now().UTC()
@@ -649,29 +797,29 @@ func (r *Repository) ClaimNextPendingJob(nodeID, encoder string, freeBytes, tota
 		SET status = 'assigned', assigned_node_id = ?, encoder_used = ?,
 			progress_percent = 0, fps = 0, eta_sec = 0, error_message = '', updated_at = ?
 		WHERE id = ? AND status = 'pending'`,
-		nodeID, encoder, now, jobID,
+		nodeID, selectedEncoder, now, jobID,
 	)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return nil, nil, ErrNoPendingJob
+		return nil, nil, "", ErrNoPendingJob
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 
 	job, err := r.GetJob(jobID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	lib, err := r.GetLibrary(job.LibraryID)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
-	return job, lib, nil
+	return job, lib, selectedEncoder, nil
 }
 
 func (r *Repository) UpdateJobProgress(jobID int64, nodeID string, status protocol.JobStatus, pct, fps float64, etaSec int, encoder string) (*protocol.Job, error) {
@@ -920,7 +1068,7 @@ const jobSelectSQL = `
 	SELECT
 		j.id, j.library_id, COALESCE(l.name, ''), j.relative_path, j.output_relative_path,
 		j.source_size_bytes, j.source_mtime, j.output_mtime, j.source_codec, j.source_bitrate_kbps,
-		j.duration_sec, j.stream_map_json, j.status, j.skip_reason, j.force_encode,
+		j.video_height, j.duration_sec, j.stream_map_json, j.status, j.skip_reason, j.force_encode,
 		j.assigned_node_id, COALESCE(n.name, ''), j.output_size_bytes, j.encoder_used,
 		j.progress_percent, j.fps, j.eta_sec, j.retry_count, j.error_message,
 		j.created_at, j.updated_at, j.completed_at
@@ -934,10 +1082,11 @@ type scanner interface {
 
 func scanLibrary(s scanner) (*protocol.Library, error) {
 	var lib protocol.Library
-	var mode, tier, langsJSON string
+	var mode, targetCodec, priority, tier, langsJSON string
 	var skipHEVC, keepDef, keepForced, enabled int
 	err := s.Scan(
 		&lib.ID, &lib.Name, &lib.SourcePath, &mode, &lib.DestinationPath, &lib.ArchivePath,
+		&targetCodec, &priority,
 		&skipHEVC, &lib.MinBitrateKbps, &lib.MinSavingsPercent, &tier,
 		&langsJSON, &keepDef, &keepForced, &lib.ExtraFFmpegArgs, &enabled,
 		&lib.CreatedAt, &lib.UpdatedAt,
@@ -946,6 +1095,14 @@ func scanLibrary(s scanner) (*protocol.Library, error) {
 		return nil, err
 	}
 	lib.OutputMode = protocol.OutputMode(mode)
+	lib.TargetCodec = protocol.TargetCodec(targetCodec)
+	if lib.TargetCodec == "" {
+		lib.TargetCodec = protocol.TargetCodecHEVC
+	}
+	lib.Priority = protocol.LibraryPriority(priority)
+	if lib.Priority == "" {
+		lib.Priority = protocol.PriorityNormal
+	}
 	lib.QualityTier = protocol.QualityTier(tier)
 	lib.SkipIfAlreadyHEVC = skipHEVC != 0
 	lib.KeepDefaultAudio = keepDef != 0
@@ -959,10 +1116,10 @@ func scanLibrary(s scanner) (*protocol.Library, error) {
 
 func scanNode(s scanner) (*protocol.Node, error) {
 	var node protocol.Node
-	var capsJSON, rulesJSON, mapJSON, status string
+	var capsJSON, rulesJSON, mapJSON, routingJSON, status string
 	err := s.Scan(
 		&node.ID, &node.Name, &node.OS, &node.Arch,
-		&capsJSON, &rulesJSON, &mapJSON, &status, &node.PauseReason,
+		&capsJSON, &rulesJSON, &mapJSON, &routingJSON, &status, &node.PauseReason,
 		&node.LastHeartbeat, &node.CreatedAt, &node.UpdatedAt,
 	)
 	if err != nil {
@@ -972,11 +1129,18 @@ func scanNode(s scanner) (*protocol.Node, error) {
 	_ = json.Unmarshal([]byte(capsJSON), &node.Capabilities)
 	_ = json.Unmarshal([]byte(rulesJSON), &node.CourtesyRules)
 	_ = json.Unmarshal([]byte(mapJSON), &node.PathMappings)
+	_ = json.Unmarshal([]byte(routingJSON), &node.RoutingRules)
 	if node.CourtesyRules.PauseOnProcesses == nil {
 		node.CourtesyRules.PauseOnProcesses = []string{}
 	}
 	if node.PathMappings == nil {
 		node.PathMappings = []protocol.PathMapping{}
+	}
+	if node.RoutingRules.AllowedLibraryIDs == nil {
+		node.RoutingRules.AllowedLibraryIDs = []int64{}
+	}
+	if node.RoutingRules.DisabledEncoders == nil {
+		node.RoutingRules.DisabledEncoders = []string{}
 	}
 	return &node, nil
 }
@@ -989,7 +1153,7 @@ func scanJob(s scanner) (*protocol.Job, error) {
 	err := s.Scan(
 		&job.ID, &job.LibraryID, &job.LibraryName, &job.RelativePath, &job.OutputRelativePath,
 		&job.SourceSizeBytes, &job.SourceMtime, &job.OutputMtime, &job.SourceCodec, &job.SourceBitrateKbps,
-		&job.DurationSec, &smJSON, &status, &job.SkipReason, &forceEnc,
+		&job.VideoHeight, &job.DurationSec, &smJSON, &status, &job.SkipReason, &forceEnc,
 		&job.AssignedNodeID, &job.AssignedNodeName, &job.OutputSizeBytes, &job.EncoderUsed,
 		&job.ProgressPercent, &job.FPS, &job.ETASec, &job.RetryCount, &job.ErrorMessage,
 		&job.CreatedAt, &job.UpdatedAt, &completedAt,

@@ -48,7 +48,7 @@ func BuildEncodeArgsWithDevice(
 	}
 
 	args := []string{"-hide_banner"}
-	if encoder == "hevc_qsv" && qsvDevice != "" {
+	if (encoder == "hevc_qsv" || encoder == "av1_qsv") && qsvDevice != "" {
 		args = append(args,
 			"-init_hw_device", "qsv=hw:"+qsvDevice,
 			"-filter_hw_device", "hw",
@@ -180,6 +180,72 @@ func encoderPresetArgs(encoder string, tier protocol.QualityTier, is10Bit bool, 
 		args := []string{"-c:v", "libx265", "-preset", preset, "-crf", crf}
 		if is10Bit {
 			args = append(args, "-pix_fmt", "yuv420p10le", "-profile:v", "main10")
+		}
+		return args, nil
+
+	case "av1_nvenc":
+		var preset, cq string
+		switch tier {
+		case protocol.QualityHighFidelity:
+			preset, cq = "p7", "26"
+		case protocol.QualityCompact:
+			preset, cq = "p5", "35"
+		default:
+			preset, cq = "p6", "30"
+		}
+		args := []string{
+			"-c:v", "av1_nvenc",
+			"-preset", preset,
+			"-rc", "vbr",
+			"-cq", cq,
+			"-b:v", "0",
+			"-multipass", "fullres",
+			"-rc-lookahead", "32",
+			"-spatial-aq", "1",
+			"-temporal-aq", "1",
+		}
+		if is10Bit {
+			args = append(args, "-pix_fmt", "p010le")
+		}
+		return args, nil
+
+	case "av1_qsv":
+		var preset, quality string
+		switch tier {
+		case protocol.QualityHighFidelity:
+			preset, quality = "slower", "24"
+		case protocol.QualityCompact:
+			preset, quality = "faster", "34"
+		default:
+			preset, quality = "medium", "29"
+		}
+		var args []string
+		if qsvDevice != "" {
+			if is10Bit {
+				args = append(args, "-vf", "format=p010le,hwupload=extra_hw_frames=64")
+			} else {
+				args = append(args, "-vf", "format=nv12,hwupload=extra_hw_frames=64")
+			}
+		}
+		args = append(args, "-c:v", "av1_qsv", "-preset", preset, "-global_quality", quality)
+		if is10Bit && qsvDevice == "" {
+			args = append(args, "-pix_fmt", "p010le")
+		}
+		return args, nil
+
+	case "libsvtav1":
+		var preset, crf string
+		switch tier {
+		case protocol.QualityHighFidelity:
+			preset, crf = "4", "26"
+		case protocol.QualityCompact:
+			preset, crf = "8", "35"
+		default:
+			preset, crf = "6", "30"
+		}
+		args := []string{"-c:v", "libsvtav1", "-preset", preset, "-crf", crf}
+		if is10Bit {
+			args = append(args, "-pix_fmt", "yuv420p10le")
 		}
 		return args, nil
 

@@ -251,18 +251,29 @@ func (s *Scanner) processFile(
 		SourceMtime:        mtime,
 		SourceCodec:        probe.VideoCodec,
 		SourceBitrateKbps:  probe.BitrateKbps,
+		VideoHeight:        probe.VideoHeight,
 		DurationSec:        probe.DurationSec,
 		ForceEncode:        forceEncode,
 	}
 
-	if !forceEncode && lib.SkipIfAlreadyHEVC && (probe.VideoCodec == "hevc" || probe.VideoCodec == "h265" || probe.VideoCodec == "av1") {
-		job.Status = protocol.JobStatusSkipped
-		job.SkipReason = "Already HEVC/AV1"
-		saved, err := s.repo.UpsertScannedJob(job)
-		if err == nil && s.emitter != nil {
-			s.emitter.EmitJobUpdate(saved)
+	if !forceEncode && lib.SkipIfAlreadyHEVC {
+		var skipCodecReason string
+		if lib.TargetCodec == protocol.TargetCodecAV1 {
+			if probe.VideoCodec == "av1" {
+				skipCodecReason = "Already AV1"
+			}
+		} else if probe.VideoCodec == "hevc" || probe.VideoCodec == "h265" || probe.VideoCodec == "av1" {
+			skipCodecReason = "Already HEVC/AV1"
 		}
-		return false, true
+		if skipCodecReason != "" {
+			job.Status = protocol.JobStatusSkipped
+			job.SkipReason = skipCodecReason
+			saved, err := s.repo.UpsertScannedJob(job)
+			if err == nil && s.emitter != nil {
+				s.emitter.EmitJobUpdate(saved)
+			}
+			return false, true
+		}
 	}
 
 	if !forceEncode && lib.MinBitrateKbps > 0 && probe.BitrateKbps > 0 && probe.BitrateKbps < lib.MinBitrateKbps {

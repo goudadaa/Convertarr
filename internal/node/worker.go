@@ -65,6 +65,7 @@ type Worker struct {
 	caps           protocol.Capabilities
 	rules          protocol.CourtesyRules
 	pathMappings   []protocol.PathMapping
+	routingRules   protocol.NodeRoutingRules
 	courtesyPaused    bool
 	manualPaused      bool
 	remotePaused      bool
@@ -121,6 +122,7 @@ func NewWorker(cfg Config) (*Worker, error) {
 		w.caps = cached.Capabilities
 		w.rules = cached.CourtesyRules
 		w.pathMappings = cached.PathMappings
+		w.routingRules = cached.RoutingRules
 	}
 
 	w.monitor = courtesy.NewMonitor(w.rules, w.onCourtesyPause, w.onCourtesyResume)
@@ -258,13 +260,16 @@ func (w *Worker) Run(ctx context.Context) error {
 	w.mu.Unlock()
 
 	det := w.detectedCaps
-	if !det.NVENC && !det.QSV && !det.CPU {
+	if !det.NVENC && !det.QSV && !det.CPU && !det.AV1NVENC && !det.AV1QSV && !det.AV1CPU {
 		log.Printf("[node %s] probing hardware encoders...", w.cfg.Name)
 		probed := media.ProbeEncoders(ctx)
 		det = protocol.Capabilities{
-			NVENC: probed.NVENC,
-			QSV:   probed.QSV,
-			CPU:   probed.CPU,
+			NVENC:    probed.NVENC,
+			QSV:      probed.QSV,
+			CPU:      probed.CPU,
+			AV1NVENC: probed.AV1NVENC,
+			AV1QSV:   probed.AV1QSV,
+			AV1CPU:   probed.AV1CPU,
 		}
 		w.detectedCaps = det
 	}
@@ -272,15 +277,19 @@ func (w *Worker) Run(ctx context.Context) error {
 	w.caps.NVENC = det.NVENC
 	w.caps.QSV = det.QSV
 	w.caps.CPU = det.CPU
+	w.caps.AV1NVENC = det.AV1NVENC
+	w.caps.AV1QSV = det.AV1QSV
+	w.caps.AV1CPU = det.AV1CPU
 	if w.caps.MaxConcurrentGPU == 0 && w.caps.MaxConcurrentCPU == 0 {
-		if det.NVENC || det.QSV {
+		if det.NVENC || det.QSV || det.AV1NVENC || det.AV1QSV {
 			w.caps.MaxConcurrentGPU = 1
 		} else {
 			w.caps.MaxConcurrentCPU = 1
 		}
 	}
 	w.mu.Unlock()
-	log.Printf("[node %s] encoders detected: NVENC=%v QSV=%v CPU=%v", w.cfg.Name, det.NVENC, det.QSV, det.CPU)
+	log.Printf("[node %s] encoders detected: HEVC(NVENC=%v QSV=%v CPU=%v) AV1(NVENC=%v QSV=%v CPU=%v)",
+		w.cfg.Name, det.NVENC, det.QSV, det.CPU, det.AV1NVENC, det.AV1QSV, det.AV1CPU)
 
 	go w.monitor.Run(ctx)
 	go w.wsLoop(ctx)
@@ -520,6 +529,7 @@ func (w *Worker) handleIncomingWS(msg protocol.NodeWSMessage) {
 		w.caps.MaxConcurrentCPU = msg.Config.Capabilities.MaxConcurrentCPU
 		w.rules = msg.Config.CourtesyRules
 		w.pathMappings = msg.Config.PathMappings
+		w.routingRules = msg.Config.RoutingRules
 		w.remotePaused = msg.Config.Paused
 		w.remotePauseReason = msg.Config.PauseReason
 		nowPaused := w.isPausedLocked()
@@ -716,51 +726,129 @@ func (w *Worker) triggerClaim() {
 }
 
 func (w *Worker) tryClaimSlots(ctx context.Context) {
+	// Fill GPU slots before CPU slots.
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		enc, isGPU, ok := w.reserveSlot()
+		encs, ok := w.reserveGPUSlot()
+		if !ok {
+			break
+		}
+		claim, err := w.claimJob(ctx, encs)
+		if err != nil || claim == nil {
+			w.releaseSlot(true)
+			break
+		}
+		selectedEnc := claim.Encoder
+		if selectedEnc == "" {
+			selectedEnc = encs[0]
+		}
+		go w.executeJob(ctx, claim, selectedEnc, true)
+	}
+
+	// Fill CPU slots (which can also pick up AV1 jobs if GPU is HEVC-only).
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		encs, ok := w.reserveCPUSlot()
 		if !ok {
 			return
 		}
-
-		claim, err := w.claimJob(ctx, enc)
-		if err != nil {
-			w.releaseSlot(isGPU)
+		claim, err := w.claimJob(ctx, encs)
+		if err != nil || claim == nil {
+			w.releaseSlot(false)
 			return
 		}
-		if claim == nil {
-			w.releaseSlot(isGPU)
-			return
+		selectedEnc := claim.Encoder
+		if selectedEnc == "" {
+			selectedEnc = encs[0]
 		}
-
-		go w.executeJob(ctx, claim, enc, isGPU)
+		go w.executeJob(ctx, claim, selectedEnc, false)
 	}
 }
 
-func (w *Worker) reserveSlot() (encoder string, isGPU bool, ok bool) {
+func filterDisabledEncoders(candidates, disabled []string) []string {
+	if len(disabled) == 0 {
+		return candidates
+	}
+	disabledSet := make(map[string]bool, len(disabled))
+	for _, d := range disabled {
+		e := strings.ToLower(strings.TrimSpace(d))
+		if e != "" {
+			disabledSet[e] = true
+		}
+	}
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if !disabledSet[strings.ToLower(c)] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (w *Worker) reserveGPUSlot() ([]string, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if !w.connected || w.isPausedLocked() || w.updating {
-		return "", false, false
+	if !w.connected || w.isPausedLocked() || w.updating || w.activeGPU >= w.caps.MaxConcurrentGPU {
+		return nil, false
 	}
 
-	// Fill GPU slots before CPU slots.
-	if w.activeGPU < w.caps.MaxConcurrentGPU && (w.detectedCaps.NVENC || w.detectedCaps.QSV) {
-		w.activeGPU++
-		if w.detectedCaps.NVENC {
-			return "hevc_nvenc", true, true
-		}
-		return "hevc_qsv", true, true
+	var candidates []string
+	if w.detectedCaps.NVENC {
+		candidates = append(candidates, "hevc_nvenc")
+	}
+	if w.detectedCaps.AV1NVENC {
+		candidates = append(candidates, "av1_nvenc")
+	}
+	if w.detectedCaps.QSV {
+		candidates = append(candidates, "hevc_qsv")
+	}
+	if w.detectedCaps.AV1QSV {
+		candidates = append(candidates, "av1_qsv")
+	}
+	candidates = filterDisabledEncoders(candidates, w.routingRules.DisabledEncoders)
+	if len(candidates) == 0 {
+		return nil, false
+	}
+	w.activeGPU++
+	return candidates, true
+}
+
+func (w *Worker) reserveCPUSlot() ([]string, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if !w.connected || w.isPausedLocked() || w.updating || w.activeCPU >= w.caps.MaxConcurrentCPU {
+		return nil, false
 	}
 
-	if w.activeCPU < w.caps.MaxConcurrentCPU && w.detectedCaps.CPU {
-		w.activeCPU++
-		return "libx265", false, true
+	var candidates []string
+	if w.detectedCaps.CPU {
+		candidates = append(candidates, "libx265")
 	}
+	if w.detectedCaps.AV1CPU {
+		candidates = append(candidates, "libsvtav1")
+	}
+	candidates = filterDisabledEncoders(candidates, w.routingRules.DisabledEncoders)
+	if len(candidates) == 0 {
+		return nil, false
+	}
+	w.activeCPU++
+	return candidates, true
+}
 
+// reserveSlot preserves compatibility for unit tests reserving a single slot (GPU preferred, then CPU).
+func (w *Worker) reserveSlot() (encoder string, isGPU bool, ok bool) {
+	if encs, ok := w.reserveGPUSlot(); ok {
+		return encs[0], true, true
+	}
+	if encs, ok := w.reserveCPUSlot(); ok {
+		return encs[0], false, true
+	}
 	return "", false, false
 }
 
@@ -774,13 +862,17 @@ func (w *Worker) releaseSlot(isGPU bool) {
 	w.mu.Unlock()
 }
 
-func (w *Worker) claimJob(ctx context.Context, encoder string) (*protocol.ClaimResponse, error) {
+func (w *Worker) claimJob(ctx context.Context, encoders []string) (*protocol.ClaimResponse, error) {
+	if len(encoders) == 0 {
+		return nil, nil
+	}
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
 	body, _ := json.Marshal(protocol.ClaimRequest{
-		Encoder: encoder,
-		Storage: MeasureScratchStorage(w.cfg.ScratchDir),
+		Encoder:  encoders[0],
+		Encoders: encoders,
+		Storage:  MeasureScratchStorage(w.cfg.ScratchDir),
 	})
 	u := fmt.Sprintf("%s/api/nodes/%s/claim", strings.TrimRight(w.cfg.ControllerURL, "/"), url.PathEscape(w.nodeID))
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, bytes.NewReader(body))

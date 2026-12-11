@@ -32,6 +32,7 @@ import type {
   Library,
   Node,
   PendingPair,
+  QueueSortOrder,
   ScanStatusEvent,
   UIWSMessage,
   UpdateStatus,
@@ -82,6 +83,7 @@ export function App() {
   const [lastJobUpdate, setLastJobUpdate] = useState<Job | null>(null);
   const [settings, setSettings] = useState<ClusterSettings | null>(null);
   const [clusterPause, setClusterPause] = useState<ClusterPauseState>({ paused: false });
+  const [queueOrder, setQueueOrder] = useState<QueueSortOrder>("fifo");
   const [pauseBusy, setPauseBusy] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
@@ -109,7 +111,7 @@ export function App() {
 
   const loadInitialData = useCallback(async () => {
     try {
-      const [s, n, l, cfg, pairs, upd, cp] = await Promise.all([
+      const [s, n, l, cfg, pairs, upd, cp, qo] = await Promise.all([
         api.getStats(),
         api.listNodes(),
         api.listLibraries(),
@@ -117,6 +119,7 @@ export function App() {
         api.listPendingPairs(),
         api.getUpdates(),
         api.getClusterPause(),
+        api.getQueueOrder(),
       ]);
       setStats(s);
       setNodes(n);
@@ -125,6 +128,7 @@ export function App() {
       setPendingPairs(pairs);
       setUpdateStatus(upd);
       setClusterPause(cp);
+      if (qo?.order) setQueueOrder(qo.order);
     } catch {
       // handled by auth/WS
     }
@@ -204,6 +208,7 @@ export function App() {
               }
               if (msg.pending_pairs) setPendingPairs(msg.pending_pairs);
               if (msg.cluster_pause) setClusterPause(msg.cluster_pause);
+              if (msg.queue_sort_order) setQueueOrder(msg.queue_sort_order);
               break;
             case "pair_request":
               if (msg.pair) {
@@ -285,6 +290,12 @@ export function App() {
             case "cluster_pause":
               if (msg.cluster_pause) {
                 setClusterPause(msg.cluster_pause);
+              }
+              break;
+            case "queue_order":
+              if (msg.queue_sort_order) {
+                setQueueOrder(msg.queue_sort_order);
+                setWsRevision((r) => r + 1);
               }
               break;
           }
@@ -660,6 +671,7 @@ export function App() {
           {tab === "nodes" && (
             <NodesView
               nodes={nodes}
+              libraries={libraries}
               updateStatus={updateStatus}
               clusterPause={clusterPause}
               onRefresh={loadInitialData}
@@ -678,6 +690,8 @@ export function App() {
               libraries={libraries}
               wsRevision={wsRevision}
               lastJobUpdate={lastJobUpdate}
+              queueOrder={queueOrder}
+              onQueueOrderChange={setQueueOrder}
             />
           )}
         </div>

@@ -7,13 +7,15 @@ import {
   Trash2,
 } from "lucide-react";
 import { api, formatBytes, formatDuration, formatSpeed } from "../api";
-import type { Job, JobStatus, Library } from "../types";
+import type { Job, JobStatus, Library, QueueSortOrder } from "../types";
 import { Modal } from "./Modal";
 
 interface JobsViewProps {
   libraries: Library[];
   wsRevision: number;
   lastJobUpdate: Job | null;
+  queueOrder: QueueSortOrder;
+  onQueueOrderChange: (order: QueueSortOrder) => void;
 }
 
 const ACTIVE_STATUSES = new Set<JobStatus>([
@@ -33,7 +35,13 @@ const STATUS_TABS: { value: string; label: string }[] = [
   { value: "failed", label: "Failed" },
 ];
 
-export function JobsView({ libraries, wsRevision, lastJobUpdate }: JobsViewProps) {
+export function JobsView({
+  libraries,
+  wsRevision,
+  lastJobUpdate,
+  queueOrder,
+  onQueueOrderChange,
+}: JobsViewProps) {
   const [status, setStatus] = useState("all");
   const [libraryId, setLibraryId] = useState(0);
   const [search, setSearch] = useState("");
@@ -141,6 +149,22 @@ export function JobsView({ libraries, wsRevision, lastJobUpdate }: JobsViewProps
               </option>
             ))}
           </select>
+          <select
+            aria-label="Queue priority order"
+            value={queueOrder}
+            onChange={async (e) => {
+              const next = e.target.value as QueueSortOrder;
+              onQueueOrderChange(next);
+              await api.setQueueOrder(next);
+              loadJobs();
+            }}
+            className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-sm text-slate-200"
+          >
+            <option value="fifo">Queue: Oldest First (FIFO)</option>
+            <option value="largest">Queue: Largest First</option>
+            <option value="smallest">Queue: Smallest First</option>
+            <option value="newest">Queue: Newest First</option>
+          </select>
         </div>
       </div>
 
@@ -210,7 +234,14 @@ export function JobsView({ libraries, wsRevision, lastJobUpdate }: JobsViewProps
                       </p>
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-300 tabular-nums">
-                      <span className="font-mono uppercase">{job.source_codec || "—"}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono uppercase">{job.source_codec || "—"}</span>
+                        {job.video_height > 0 && (
+                          <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                            {job.video_height}p
+                          </span>
+                        )}
+                      </div>
                       <div className="text-slate-400">
                         {formatBytes(job.source_size_bytes)}
                         {job.source_bitrate_kbps > 0 ? ` · ${job.source_bitrate_kbps}k` : ""}
