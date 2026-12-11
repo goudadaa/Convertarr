@@ -5,8 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -146,6 +151,27 @@ func VerifyOutput(ctx context.Context, outputPath string, expectedDurationSec fl
 	return summary, nil
 }
 
+// DetectDRIRenderDevice returns the Linux DRM render node for Intel QSV/VAAPI
+// (e.g. /dev/dri/renderD128), or "" on non-Linux hosts or when absent.
+func DetectDRIRenderDevice() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	if env := strings.TrimSpace(os.Getenv("CONVERTARR_QSV_DEVICE")); env != "" {
+		return env
+	}
+	const preferred = "/dev/dri/renderD128"
+	if _, err := os.Stat(preferred); err == nil {
+		return preferred
+	}
+	matches, err := filepath.Glob("/dev/dri/renderD*")
+	if err == nil && len(matches) > 0 {
+		sort.Strings(matches)
+		return matches[0]
+	}
+	return ""
+}
+
 // ProbeEncoders tests hevc_nvenc, hevc_qsv, and libx265 with a 1-frame synthetic lavfi encode.
 func ProbeEncoders(ctx context.Context) DetectedEncoders {
 	return DetectedEncoders{
@@ -159,13 +185,43 @@ func testEncoder(ctx context.Context, encoder string) bool {
 	testCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(testCtx, "ffmpeg",
+	var args []string
+	if encoder == "hevc_qsv" {
+		if renderDev := DetectDRIRenderDevice(); renderDev != "" {
+			args = append(args,
+				"-init_hw_device", "qsv=hw:"+renderDev,
+				"-filter_hw_device", "hw",
+			)
+		}
+	}
+
+	args = append(args,
 		"-hide_banner", "-loglevel", "error",
 		"-f", "lavfi",
 		"-i", "color=c=black:s=256x256:d=0.1",
 		"-frames:v", "1",
-		"-c:v", encoder,
-		"-f", "null", "-",
 	)
-	return cmd.Run() == nil
+
+	if encoder == "hevc_qsv" {
+		if DetectDRIRenderDevice() != "" {
+			args = append(args, "-vf", "format=nv12,hwupload=extra_hw_frames=64")
+		} else {
+			args = append(args, "-pix_fmt", "nv12")
+		}
+	}
+
+	args = append(args, "-c:v", encoder, "-f", "null", "-")
+
+	cmd := exec.CommandContext(testCtx, "ffmpeg", args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.Join(strings.Fields(stderr.String()), " ")
+		if msg == "" {
+			msg = err.Error()
+		}
+		log.Printf("[media] probe %s unavailable: %s", encoder, msg)
+		return false
+	}
+	return true
 }

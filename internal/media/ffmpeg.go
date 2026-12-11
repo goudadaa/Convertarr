@@ -27,6 +27,19 @@ func BuildEncodeArgs(
 	sm protocol.StreamMap,
 	extraArgs string,
 ) ([]string, error) {
+	return BuildEncodeArgsWithDevice(inputPath, outputPath, encoder, tier, sm, extraArgs, DetectDRIRenderDevice())
+}
+
+// BuildEncodeArgsWithDevice allows specifying an explicit Linux DRM render device for QSV.
+func BuildEncodeArgsWithDevice(
+	inputPath string,
+	outputPath string,
+	encoder string,
+	tier protocol.QualityTier,
+	sm protocol.StreamMap,
+	extraArgs string,
+	qsvDevice string,
+) ([]string, error) {
 	if encoder == "" {
 		encoder = "libx265"
 	}
@@ -34,11 +47,17 @@ func BuildEncodeArgs(
 		tier = protocol.QualityBalanced
 	}
 
-	args := []string{
-		"-hide_banner",
+	args := []string{"-hide_banner"}
+	if encoder == "hevc_qsv" && qsvDevice != "" {
+		args = append(args,
+			"-init_hw_device", "qsv=hw:"+qsvDevice,
+			"-filter_hw_device", "hw",
+		)
+	}
+	args = append(args,
 		"-i", inputPath,
 		"-map", fmt.Sprintf("0:%d", sm.VideoIndex),
-	}
+	)
 
 	for _, aIdx := range sm.AudioIndices {
 		args = append(args, "-map", fmt.Sprintf("0:%d", aIdx))
@@ -49,7 +68,7 @@ func BuildEncodeArgs(
 
 	args = append(args, "-map_metadata", "0", "-map_chapters", "0")
 
-	encArgs, err := encoderPresetArgs(encoder, tier, sm.Is10Bit)
+	encArgs, err := encoderPresetArgs(encoder, tier, sm.Is10Bit, qsvDevice)
 	if err != nil {
 		return nil, err
 	}
@@ -92,7 +111,7 @@ func BuildEncodeArgs(
 	return args, nil
 }
 
-func encoderPresetArgs(encoder string, tier protocol.QualityTier, is10Bit bool) ([]string, error) {
+func encoderPresetArgs(encoder string, tier protocol.QualityTier, is10Bit bool, qsvDevice string) ([]string, error) {
 	switch encoder {
 	case "hevc_nvenc":
 		var preset, cq string
@@ -120,9 +139,20 @@ func encoderPresetArgs(encoder string, tier protocol.QualityTier, is10Bit bool) 
 		default:
 			preset, quality = "medium", "25"
 		}
-		args := []string{"-c:v", "hevc_qsv", "-preset", preset, "-global_quality", quality}
+		var args []string
+		if qsvDevice != "" {
+			if is10Bit {
+				args = append(args, "-vf", "format=p010le,hwupload=extra_hw_frames=64")
+			} else {
+				args = append(args, "-vf", "format=nv12,hwupload=extra_hw_frames=64")
+			}
+		}
+		args = append(args, "-c:v", "hevc_qsv", "-preset", preset, "-global_quality", quality)
 		if is10Bit {
-			args = append(args, "-pix_fmt", "p010le", "-profile:v", "main10")
+			if qsvDevice == "" {
+				args = append(args, "-pix_fmt", "p010le")
+			}
+			args = append(args, "-profile:v", "main10")
 		}
 		return args, nil
 

@@ -89,12 +89,38 @@ func TestBuildEncodeArgs(t *testing.T) {
 		}
 	}
 
-	argsQSV, err := BuildEncodeArgs("in.mkv", "out.mkv", "hevc_qsv", protocol.QualityCompact, sm, "")
+	argsQSV, err := BuildEncodeArgsWithDevice("in.mkv", "out.mkv", "hevc_qsv", protocol.QualityCompact, sm, "", "")
 	if err != nil {
 		t.Fatalf("QSV BuildEncodeArgs error: %v", err)
 	}
 	if !containsSub(joinSlice(argsQSV), "-c:v hevc_qsv -preset faster -global_quality 29") {
 		t.Fatalf("unexpected QSV args: %v", argsQSV)
+	}
+
+	// Linux QSV with DRM render device (10-bit and 8-bit)
+	argsQSVLinux10, err := BuildEncodeArgsWithDevice("in.mkv", "out.mkv", "hevc_qsv", protocol.QualityBalanced, sm, "", "/dev/dri/renderD128")
+	if err != nil {
+		t.Fatalf("Linux QSV 10-bit error: %v", err)
+	}
+	for _, want := range []string{
+		"-init_hw_device qsv=hw:/dev/dri/renderD128",
+		"-filter_hw_device hw",
+		"-vf format=p010le,hwupload=extra_hw_frames=64",
+		"-c:v hevc_qsv -preset medium -global_quality 25 -profile:v main10",
+	} {
+		if !containsSub(joinSlice(argsQSVLinux10), want) {
+			t.Fatalf("expected %q in Linux QSV 10-bit args: %v", want, argsQSVLinux10)
+		}
+	}
+
+	sm8 := sm
+	sm8.Is10Bit = false
+	argsQSVLinux8, err := BuildEncodeArgsWithDevice("in.mkv", "out.mkv", "hevc_qsv", protocol.QualityBalanced, sm8, "", "/dev/dri/renderD128")
+	if err != nil {
+		t.Fatalf("Linux QSV 8-bit error: %v", err)
+	}
+	if !containsSub(joinSlice(argsQSVLinux8), "-vf format=nv12,hwupload=extra_hw_frames=64") {
+		t.Fatalf("expected nv12 hwupload in Linux QSV 8-bit args: %v", argsQSVLinux8)
 	}
 
 	argsCPU, err := BuildEncodeArgs("in.mkv", "out.mkv", "libx265", protocol.QualityBalanced, sm, "")
