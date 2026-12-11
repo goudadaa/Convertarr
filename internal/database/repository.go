@@ -105,13 +105,13 @@ func (r *Repository) CreateLibrary(lib *protocol.Library) error {
 		INSERT INTO libraries (
 			name, source_path, output_mode, destination_path, archive_path,
 			target_codec, priority,
-			skip_if_already_hevc, min_bitrate_kbps, min_savings_percent, quality_tier,
+			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent, quality_tier,
 			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
 			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
 		string(lib.TargetCodec), string(lib.Priority),
-		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinSavingsPercent, string(lib.QualityTier),
+		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinFileSizeMB, lib.MinSavingsPercent, string(lib.QualityTier),
 		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs), lib.ExtraFFmpegArgs, boolToInt(lib.Enabled),
 		now, now,
 	)
@@ -140,13 +140,13 @@ func (r *Repository) UpdateLibrary(lib *protocol.Library) error {
 		UPDATE libraries SET
 			name = ?, source_path = ?, output_mode = ?, destination_path = ?, archive_path = ?,
 			target_codec = ?, priority = ?,
-			skip_if_already_hevc = ?, min_bitrate_kbps = ?, min_savings_percent = ?, quality_tier = ?,
+			skip_if_already_hevc = ?, min_bitrate_kbps = ?, min_file_size_mb = ?, min_savings_percent = ?, quality_tier = ?,
 			keep_languages = ?, keep_default_audio = ?, keep_forced_subs = ?, extra_ffmpeg_args = ?,
 			enabled = ?, updated_at = ?
 		WHERE id = ?`,
 		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
 		string(lib.TargetCodec), string(lib.Priority),
-		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinSavingsPercent, string(lib.QualityTier),
+		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinFileSizeMB, lib.MinSavingsPercent, string(lib.QualityTier),
 		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs), lib.ExtraFFmpegArgs,
 		boolToInt(lib.Enabled), now, lib.ID,
 	)
@@ -177,7 +177,7 @@ func (r *Repository) GetLibrary(id int64) (*protocol.Library, error) {
 	row := r.db.QueryRow(`
 		SELECT id, name, source_path, output_mode, destination_path, archive_path,
 			target_codec, priority,
-			skip_if_already_hevc, min_bitrate_kbps, min_savings_percent, quality_tier,
+			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent, quality_tier,
 			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
 			created_at, updated_at
 		FROM libraries WHERE id = ?`, id)
@@ -192,7 +192,7 @@ func (r *Repository) ListLibraries() ([]protocol.Library, error) {
 	rows, err := r.db.Query(`
 		SELECT id, name, source_path, output_mode, destination_path, archive_path,
 			target_codec, priority,
-			skip_if_already_hevc, min_bitrate_kbps, min_savings_percent, quality_tier,
+			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent, quality_tier,
 			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
 			created_at, updated_at
 		FROM libraries ORDER BY id ASC`)
@@ -227,6 +227,12 @@ func normalizeLibraryDefaults(lib *protocol.Library) {
 	}
 	if lib.QualityTier == "" {
 		lib.QualityTier = protocol.QualityBalanced
+	}
+	if lib.MinBitrateKbps < 0 {
+		lib.MinBitrateKbps = 0
+	}
+	if lib.MinFileSizeMB < 0 {
+		lib.MinFileSizeMB = 0
 	}
 	if lib.MinSavingsPercent < 0 {
 		lib.MinSavingsPercent = 0
@@ -928,6 +934,62 @@ func (r *Repository) OverrideSkipJob(jobID int64) (*protocol.Job, error) {
 	return r.GetJob(jobID)
 }
 
+// SkipPendingJobsBelowMinSize marks existing pending (non-forced) jobs in libraryID
+// smaller than minBytes as skipped so raising min_file_size_mb takes effect immediately.
+func (r *Repository) SkipPendingJobsBelowMinSize(libraryID int64, minBytes int64) ([]int64, error) {
+	if minBytes <= 0 {
+		return nil, nil
+	}
+	tx, err := r.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`
+		SELECT id FROM jobs
+		WHERE library_id = ? AND status = 'pending' AND force_encode = 0 AND source_size_bytes < ?`,
+		libraryID, minBytes,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	now := time.Now().UTC()
+	if _, err := tx.Exec(`
+		UPDATE jobs
+		SET status = 'skipped', skip_reason = 'Below minimum file size threshold',
+			assigned_node_id = '', progress_percent = 0, fps = 0, eta_sec = 0, updated_at = ?
+		WHERE library_id = ? AND status = 'pending' AND force_encode = 0 AND source_size_bytes < ?`,
+		now, libraryID, minBytes,
+	); err != nil {
+		return nil, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
 func (r *Repository) DeleteJob(jobID int64) error {
 	res, err := r.db.Exec(`DELETE FROM jobs WHERE id = ?`, jobID)
 	if err != nil {
@@ -1087,7 +1149,7 @@ func scanLibrary(s scanner) (*protocol.Library, error) {
 	err := s.Scan(
 		&lib.ID, &lib.Name, &lib.SourcePath, &mode, &lib.DestinationPath, &lib.ArchivePath,
 		&targetCodec, &priority,
-		&skipHEVC, &lib.MinBitrateKbps, &lib.MinSavingsPercent, &tier,
+		&skipHEVC, &lib.MinBitrateKbps, &lib.MinFileSizeMB, &lib.MinSavingsPercent, &tier,
 		&langsJSON, &keepDef, &keepForced, &lib.ExtraFFmpegArgs, &enabled,
 		&lib.CreatedAt, &lib.UpdatedAt,
 	)

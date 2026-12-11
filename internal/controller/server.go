@@ -309,6 +309,16 @@ func (s *Server) handleUpdateLibrary(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if lib.MinFileSizeMB > 0 {
+		if skippedIDs, err := s.repo.SkipPendingJobsBelowMinSize(id, int64(lib.MinFileSizeMB)*1024*1024); err == nil && len(skippedIDs) > 0 {
+			for _, jid := range skippedIDs {
+				if j, err := s.repo.GetJob(jid); err == nil {
+					s.hub.EmitJobUpdate(j)
+				}
+			}
+			s.hub.EmitStatsUpdate()
+		}
+	}
 	updated, _ := s.repo.GetLibrary(id)
 	writeJSON(w, http.StatusOK, updated)
 }
@@ -955,6 +965,12 @@ func validateLibraryInput(lib *protocol.Library) error {
 		}
 	default:
 		return errors.New("invalid quality_tier")
+	}
+	if lib.MinBitrateKbps < 0 {
+		lib.MinBitrateKbps = 0
+	}
+	if lib.MinFileSizeMB < 0 {
+		lib.MinFileSizeMB = 0
 	}
 	return nil
 }

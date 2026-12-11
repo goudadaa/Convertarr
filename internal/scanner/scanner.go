@@ -192,6 +192,8 @@ func (s *Scanner) ScanLibrary(ctx context.Context, libraryID int64) (protocol.Sc
 	return ev, walkErr
 }
 
+const skipReasonBelowMinSize = "Below minimum file size threshold"
+
 func (s *Scanner) processFile(
 	ctx context.Context,
 	lib *protocol.Library,
@@ -200,6 +202,7 @@ func (s *Scanner) processFile(
 ) (queued bool, skipped bool) {
 	size := fInfo.Size()
 	mtime := fInfo.ModTime().Unix()
+	minBytes := int64(lib.MinFileSizeMB) * 1024 * 1024
 
 	existing, err := s.repo.GetJobByLibraryAndPath(lib.ID, relPath)
 	if err != nil && !errors.Is(err, database.ErrNotFound) {
@@ -209,11 +212,22 @@ func (s *Scanner) processFile(
 
 	if existing != nil {
 		switch existing.Status {
-		case protocol.JobStatusPending, protocol.JobStatusAssigned, protocol.JobStatusTransferring,
+		case protocol.JobStatusPending:
+			if !existing.ForceEncode && minBytes > 0 && size < minBytes {
+				if saved, err := s.repo.SkipJob(existing.ID, skipReasonBelowMinSize); err == nil && s.emitter != nil {
+					s.emitter.EmitJobUpdate(saved)
+				}
+				return false, true
+			}
+			return false, false
+		case protocol.JobStatusAssigned, protocol.JobStatusTransferring,
 			protocol.JobStatusEncoding, protocol.JobStatusVerifying, protocol.JobStatusUploading:
 			return false, false
 		case protocol.JobStatusCompleted, protocol.JobStatusSkipped:
-			if existing.SourceSizeBytes == size && existing.SourceMtime == mtime && !existing.ForceEncode {
+			recheckMinSize := existing.Status == protocol.JobStatusSkipped &&
+				existing.SkipReason == skipReasonBelowMinSize &&
+				(minBytes == 0 || size >= minBytes)
+			if !recheckMinSize && existing.SourceSizeBytes == size && existing.SourceMtime == mtime && !existing.ForceEncode {
 				return false, false
 			}
 		}
@@ -274,6 +288,16 @@ func (s *Scanner) processFile(
 			}
 			return false, true
 		}
+	}
+
+	if !forceEncode && minBytes > 0 && size < minBytes {
+		job.Status = protocol.JobStatusSkipped
+		job.SkipReason = skipReasonBelowMinSize
+		saved, err := s.repo.UpsertScannedJob(job)
+		if err == nil && s.emitter != nil {
+			s.emitter.EmitJobUpdate(saved)
+		}
+		return false, true
 	}
 
 	if !forceEncode && lib.MinBitrateKbps > 0 && probe.BitrateKbps > 0 && probe.BitrateKbps < lib.MinBitrateKbps {

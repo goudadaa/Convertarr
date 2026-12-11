@@ -39,6 +39,7 @@ const EMPTY_FORM: LibraryForm = {
   priority: "normal",
   skip_if_already_hevc: true,
   min_bitrate_kbps: 0,
+  min_file_size_mb: 0,
   min_savings_percent: 10.0,
   quality_tier: "balanced",
   keep_languages: ["eng", "und"],
@@ -79,6 +80,7 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
       priority: lib.priority || "normal",
       skip_if_already_hevc: lib.skip_if_already_hevc,
       min_bitrate_kbps: lib.min_bitrate_kbps,
+      min_file_size_mb: lib.min_file_size_mb || 0,
       min_savings_percent: lib.min_savings_percent,
       quality_tier: lib.quality_tier,
       keep_languages: [...(lib.keep_languages || [])],
@@ -256,6 +258,11 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
                     <span className="rounded-md bg-slate-800 px-2.5 py-1 text-slate-300 tabular-nums">
                       Min Savings: {lib.min_savings_percent}%
                     </span>
+                    {lib.min_file_size_mb > 0 && (
+                      <span className="rounded-md bg-slate-800 px-2.5 py-1 text-slate-300 tabular-nums">
+                        Min Size: {lib.min_file_size_mb} MB
+                      </span>
+                    )}
                     {lib.min_bitrate_kbps > 0 && (
                       <span className="rounded-md bg-slate-800 px-2.5 py-1 text-slate-300 tabular-nums">
                         Min Bitrate: {lib.min_bitrate_kbps} kbps
@@ -389,7 +396,7 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
             </div>
           </div>
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-300">Output Mode</label>
               <select
@@ -403,6 +410,21 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
                 <option value="mirror">Mirror (Write to destination)</option>
                 <option value="archive">Archive (Move original, write .mkv)</option>
               </select>
+            </div>
+            <div>
+              <label className="mb-1 block text-xs font-medium text-slate-300">
+                Min File Size (MB)
+              </label>
+              <input
+                type="number"
+                min={0}
+                placeholder="0 = Any"
+                value={form.min_file_size_mb}
+                onChange={(e) =>
+                  setForm({ ...form, min_file_size_mb: Math.max(0, Number(e.target.value) || 0) })
+                }
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 tabular-nums"
+              />
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-slate-300">

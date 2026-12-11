@@ -139,6 +139,7 @@ type Library struct {
 	Priority           LibraryPriority `json:"priority"`
 	SkipIfAlreadyHEVC  bool            `json:"skip_if_already_hevc"`
 	MinBitrateKbps     int             `json:"min_bitrate_kbps"`
+	MinFileSizeMB      int             `json:"min_file_size_mb"`
 	MinSavingsPercent  float64         `json:"min_savings_percent"`
 	QualityTier        QualityTier     `json:"quality_tier"`
 	KeepLanguages      []string        `json:"keep_languages"`

@@ -76,6 +76,7 @@ export interface Library {
   priority: LibraryPriority;
   skip_if_already_hevc: boolean;
   min_bitrate_kbps: number;
+  min_file_size_mb: number;
   min_savings_percent: number;
   quality_tier: QualityTier;
   keep_languages: string[];

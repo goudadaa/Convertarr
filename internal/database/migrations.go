@@ -23,6 +23,7 @@ func migrate(db *sql.DB) error {
 			priority TEXT NOT NULL DEFAULT 'normal',
 			skip_if_already_hevc INTEGER NOT NULL DEFAULT 1,
 			min_bitrate_kbps INTEGER NOT NULL DEFAULT 0,
+			min_file_size_mb INTEGER NOT NULL DEFAULT 0,
 			min_savings_percent REAL NOT NULL DEFAULT 10.0,
 			quality_tier TEXT NOT NULL DEFAULT 'balanced',
 			keep_languages TEXT NOT NULL DEFAULT '["eng","und"]',
@@ -95,6 +96,7 @@ func migrate(db *sql.DB) error {
 	}{
 		{"libraries", "target_codec", `target_codec TEXT NOT NULL DEFAULT 'hevc'`},
 		{"libraries", "priority", `priority TEXT NOT NULL DEFAULT 'normal'`},
+		{"libraries", "min_file_size_mb", `min_file_size_mb INTEGER NOT NULL DEFAULT 0`},
 		{"nodes", "routing_rules_json", `routing_rules_json TEXT NOT NULL DEFAULT '{}'`},
 		{"jobs", "video_height", `video_height INTEGER NOT NULL DEFAULT 0`},
 	}
