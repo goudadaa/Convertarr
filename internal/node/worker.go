@@ -683,10 +683,12 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 
 	inputPath, mapped := ResolveMappedPath(claim.SourceFullPath, mappings, claim.Job.SourceSizeBytes)
 	if !mapped {
-		w.sendJobProgress(jobID, protocol.JobStatusTransferring, 0, 0, 0, encoder)
+		w.sendTransferProgress(jobID, protocol.JobStatusTransferring, TransferProgress{TotalBytes: claim.Job.SourceSizeBytes}, encoder)
 		var err error
 		for attempt := 1; attempt <= 2; attempt++ {
-			inputPath, err = DownloadSource(jobCtx, w.httpClient, w.cfg.ControllerURL, w.cfg.APIKey, jobID, scratchJobDir, claim.Job.SourceSizeBytes)
+			inputPath, err = DownloadSourceWithProgress(jobCtx, w.httpClient, w.cfg.ControllerURL, w.cfg.APIKey, jobID, scratchJobDir, claim.Job.SourceSizeBytes, func(p TransferProgress) {
+				w.sendTransferProgress(jobID, protocol.JobStatusTransferring, p, encoder)
+			})
 			if err == nil {
 				break
 			}
@@ -749,7 +751,10 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 	}
 
 	// 4. Upload output.mkv for atomic commit
-	if err := UploadResult(jobCtx, w.httpClient, w.cfg.ControllerURL, w.cfg.APIKey, jobID, outputPath, encoder); err != nil {
+	w.sendTransferProgress(jobID, protocol.JobStatusUploading, TransferProgress{TotalBytes: outInfo.Size()}, encoder)
+	if err := UploadResultWithProgress(jobCtx, w.httpClient, w.cfg.ControllerURL, w.cfg.APIKey, jobID, outputPath, encoder, func(p TransferProgress) {
+		w.sendTransferProgress(jobID, protocol.JobStatusUploading, p, encoder)
+	}); err != nil {
 		if jobCtx.Err() != nil {
 			return
 		}
@@ -845,6 +850,21 @@ func (w *Worker) sendJobProgress(jobID int64, status protocol.JobStatus, pct, fp
 		FPS:             fps,
 		ETASec:          etaSec,
 		EncoderUsed:     encoder,
+	})
+}
+
+func (w *Worker) sendTransferProgress(jobID int64, status protocol.JobStatus, p TransferProgress, encoder string) {
+	w.sendWS(protocol.NodeWSMessage{
+		Type:                "progress",
+		NodeID:              w.nodeID,
+		JobID:               jobID,
+		JobStatus:           status,
+		ProgressPercent:     p.Percent,
+		ETASec:              p.ETASec,
+		TransferBytes:       p.BytesDone,
+		TransferTotalBytes:  p.TotalBytes,
+		TransferBytesPerSec: p.BytesPerSec,
+		EncoderUsed:         encoder,
 	})
 }
 

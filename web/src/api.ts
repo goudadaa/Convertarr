@@ -125,6 +125,11 @@ export function formatBytes(bytes: number): string {
   return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(idx >= 3 ? 2 : 1)} ${units[idx]}`;
 }
 
+export function formatSpeed(bytesPerSec: number): string {
+  if (!bytesPerSec || bytesPerSec <= 0) return "—";
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
 export function formatDuration(sec: number): string {
   if (!sec || sec <= 0) return "0s";
   const h = Math.floor(sec / 3600);

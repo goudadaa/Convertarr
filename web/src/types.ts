@@ -6,6 +6,7 @@ export type JobStatus =
   | "transferring"
   | "encoding"
   | "verifying"
+  | "uploading"
   | "completed"
   | "skipped"
   | "failed";
@@ -95,6 +96,9 @@ export interface Job {
   progress_percent: number;
   fps: number;
   eta_sec: number;
+  transfer_bytes?: number;
+  transfer_total_bytes?: number;
+  transfer_bytes_per_sec?: number;
   retry_count: number;
   error_message: string;
   created_at: string;

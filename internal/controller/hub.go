@@ -24,6 +24,12 @@ type wsClient[T any] struct {
 	send chan T
 }
 
+type liveTransfer struct {
+	Bytes       int64
+	Total       int64
+	BytesPerSec float64
+}
+
 // Hub manages real-time WebSocket connections for worker nodes (/ws/node) and browser UI (/ws/ui).
 type Hub struct {
 	repo    *database.Repository
@@ -32,6 +38,7 @@ type Hub struct {
 	mu           sync.RWMutex
 	nodeConns    map[string]*wsClient[protocol.NodeWSMessage]
 	nodeSlots    map[string][2]int // [activeGPU, activeCPU]
+	jobTransfers map[int64]liveTransfer
 	uiConns      map[*wsClient[protocol.UIWSMessage]]struct{}
 	lastProgress map[int64]time.Time
 }
@@ -41,6 +48,7 @@ func NewHub(repo *database.Repository) *Hub {
 		repo:         repo,
 		nodeConns:    make(map[string]*wsClient[protocol.NodeWSMessage]),
 		nodeSlots:    make(map[string][2]int),
+		jobTransfers: make(map[int64]liveTransfer),
 		uiConns:      make(map[*wsClient[protocol.UIWSMessage]]struct{}),
 		lastProgress: make(map[int64]time.Time),
 	}
@@ -150,6 +158,17 @@ func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 			if err != nil || job == nil {
 				continue
 			}
+			h.mu.Lock()
+			if msg.JobStatus == protocol.JobStatusTransferring || msg.JobStatus == protocol.JobStatusUploading {
+				h.jobTransfers[msg.JobID] = liveTransfer{
+					Bytes:       msg.TransferBytes,
+					Total:       msg.TransferTotalBytes,
+					BytesPerSec: msg.TransferBytesPerSec,
+				}
+			} else {
+				delete(h.jobTransfers, msg.JobID)
+			}
+			h.mu.Unlock()
 			_ = h.repo.UpdateNodeHeartbeat(nodeID, protocol.NodeStatusOnline, "")
 
 			statusChanged := prevJob == nil || prevJob.Status != job.Status
@@ -199,6 +218,9 @@ func (h *Hub) HandleUIWS(w http.ResponseWriter, r *http.Request) {
 
 func (h *Hub) sendSnapshot(client *wsClient[protocol.UIWSMessage]) {
 	activeJobs, _ := h.repo.ListActiveJobs()
+	for i := range activeJobs {
+		h.EnrichJob(&activeJobs[i])
+	}
 	nodes, _ := h.repo.ListNodes()
 	for i := range nodes {
 		h.EnrichNode(&nodes[i])
@@ -215,6 +237,23 @@ func (h *Hub) sendSnapshot(client *wsClient[protocol.UIWSMessage]) {
 		Stats:        stats,
 		PendingPairs: pendingPairs,
 	})
+}
+
+func (h *Hub) EnrichJob(job *protocol.Job) {
+	if job == nil {
+		return
+	}
+	if job.Status != protocol.JobStatusTransferring && job.Status != protocol.JobStatusUploading {
+		return
+	}
+	h.mu.RLock()
+	tr, ok := h.jobTransfers[job.ID]
+	h.mu.RUnlock()
+	if ok {
+		job.TransferBytes = tr.Bytes
+		job.TransferTotalBytes = tr.Total
+		job.TransferBytesPerSec = tr.BytesPerSec
+	}
 }
 
 func (h *Hub) EnrichNode(node *protocol.Node) {
@@ -270,6 +309,12 @@ func (h *Hub) EmitJobUpdate(job *protocol.Job) {
 	if job == nil {
 		return
 	}
+	if job.Status != protocol.JobStatusTransferring && job.Status != protocol.JobStatusUploading {
+		h.mu.Lock()
+		delete(h.jobTransfers, job.ID)
+		h.mu.Unlock()
+	}
+	h.EnrichJob(job)
 	h.broadcastUI(protocol.UIWSMessage{
 		Type: "job_update",
 		Job:  job,

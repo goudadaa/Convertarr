@@ -460,7 +460,7 @@ func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
 
 	if filter.Status != "" && filter.Status != "all" {
 		if filter.Status == "active" {
-			where = append(where, `j.status IN ('assigned','transferring','encoding','verifying')`)
+			where = append(where, `j.status IN ('assigned','transferring','encoding','verifying','uploading')`)
 		} else {
 			where = append(where, `j.status = ?`)
 			args = append(args, filter.Status)
@@ -494,13 +494,14 @@ func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
 			WHEN 'encoding' THEN 0
 			WHEN 'transferring' THEN 0
 			WHEN 'verifying' THEN 0
+			WHEN 'uploading' THEN 0
 			WHEN 'assigned' THEN 0
 			WHEN 'pending' THEN 1
 			WHEN 'failed' THEN 2
 			WHEN 'completed' THEN 3
 			ELSE 4
 		END,
-		CASE WHEN j.status IN ('assigned','transferring','encoding','verifying','pending') THEN j.id ELSE 0 END ASC,
+		CASE WHEN j.status IN ('assigned','transferring','encoding','verifying','uploading','pending') THEN j.id ELSE 0 END ASC,
 		COALESCE(j.completed_at, j.updated_at) DESC, j.id DESC
 		LIMIT ? OFFSET ?`
 	queryArgs := append(append([]any{}, args...), limit, offset)
@@ -526,7 +527,7 @@ func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
 }
 
 func (r *Repository) ListActiveJobs() ([]protocol.Job, error) {
-	rows, err := r.db.Query(jobSelectSQL + ` WHERE j.status IN ('assigned','transferring','encoding','verifying') ORDER BY j.id ASC`)
+	rows, err := r.db.Query(jobSelectSQL + ` WHERE j.status IN ('assigned','transferring','encoding','verifying','uploading') ORDER BY j.id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -610,7 +611,7 @@ func (r *Repository) UpdateJobProgress(jobID int64, nodeID string, status protoc
 		SET status = ?, progress_percent = ?, fps = ?, eta_sec = ?,
 			encoder_used = CASE WHEN ? != '' THEN ? ELSE encoder_used END,
 			updated_at = ?
-		WHERE id = ? AND assigned_node_id = ? AND status IN ('assigned','transferring','encoding','verifying')`,
+		WHERE id = ? AND assigned_node_id = ? AND status IN ('assigned','transferring','encoding','verifying','uploading')`,
 		string(status), pct, fps, etaSec, encoder, encoder, now, jobID, nodeID,
 	)
 	if err != nil {
@@ -751,7 +752,7 @@ func (r *Repository) RequeueStaleJobs(timeout time.Duration, maxRetries int) ([]
 
 		jRows, err := r.db.Query(`
 			SELECT id, retry_count FROM jobs
-			WHERE assigned_node_id = ? AND status IN ('assigned','transferring','encoding','verifying')`,
+			WHERE assigned_node_id = ? AND status IN ('assigned','transferring','encoding','verifying','uploading')`,
 			nodeID,
 		)
 		if err != nil {
@@ -801,7 +802,7 @@ func (r *Repository) GetDashboardStats() (*protocol.DashboardStats, error) {
 			COALESCE(SUM(CASE WHEN status = 'completed' THEN source_size_bytes ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'completed' THEN output_size_bytes ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status IN ('assigned','transferring','encoding','verifying') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status IN ('assigned','transferring','encoding','verifying','uploading') THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),

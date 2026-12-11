@@ -8,7 +8,7 @@ import {
   Server,
   Zap,
 } from "lucide-react";
-import { formatBytes, formatDuration } from "../api";
+import { formatBytes, formatDuration, formatSpeed } from "../api";
 import type { DashboardStats, Job, Node } from "../types";
 
 interface DashboardViewProps {
@@ -213,54 +213,97 @@ export function DashboardView({
             </div>
           ) : (
             <div className="space-y-3">
-              {activeJobs.map((job) => (
-                <div
-                  key={job.id}
-                  className="rounded-xl border border-slate-800 bg-slate-950/70 p-4"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium text-slate-100" title={job.relative_path}>
-                        {job.relative_path}
-                      </p>
-                      <p className="mt-0.5 text-xs text-slate-400">
-                        {job.library_name || `Library #${job.library_id}`} ·{" "}
-                        <span className="text-slate-300">
-                          {job.assigned_node_name || job.assigned_node_id}
-                        </span>
-                      </p>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      {job.encoder_used && (
-                        <span className="rounded-md bg-indigo-500/15 px-2 py-0.5 font-mono text-xs font-medium text-indigo-300">
-                          {job.encoder_used}
-                        </span>
-                      )}
-                      <span className="rounded-md bg-slate-800 px-2 py-0.5 text-xs font-medium capitalize text-slate-300">
-                        {job.status}
-                      </span>
-                    </div>
-                  </div>
+              {activeJobs.map((job) => {
+                const isDownload = job.status === "transferring";
+                const isUpload = job.status === "uploading";
+                const isTransfer = isDownload || isUpload;
+                const isVerifying = job.status === "verifying";
 
-                  <div className="mt-3">
-                    <div className="mb-1.5 flex items-center justify-between text-xs tabular-nums">
-                      <span className="font-mono text-slate-300">
-                        {job.progress_percent.toFixed(1)}%
-                      </span>
-                      <span className="font-mono text-slate-400">
-                        {job.fps > 0 ? `${job.fps.toFixed(1)} fps` : "—"} · ETA{" "}
-                        {job.eta_sec > 0 ? formatDuration(job.eta_sec) : "—"}
-                      </span>
+                const stageLabel = isDownload
+                  ? "Downloading"
+                  : isUpload
+                  ? "Uploading"
+                  : isVerifying
+                  ? "Verifying"
+                  : job.status === "encoding"
+                  ? "Encoding"
+                  : job.status;
+
+                const stageBadgeClass = isDownload
+                  ? "bg-sky-500/15 text-sky-300"
+                  : isUpload
+                  ? "bg-emerald-500/15 text-emerald-300"
+                  : isVerifying
+                  ? "bg-violet-500/20 text-violet-200"
+                  : "bg-slate-800 text-slate-300";
+
+                const barClass = isDownload
+                  ? "from-sky-500 to-cyan-400"
+                  : isUpload
+                  ? "from-emerald-500 to-teal-400"
+                  : isVerifying
+                  ? "from-violet-500 to-purple-400"
+                  : "from-indigo-500 to-sky-400";
+
+                return (
+                  <div
+                    key={job.id}
+                    className="rounded-xl border border-slate-800 bg-slate-950/70 p-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <p className="truncate text-sm font-medium text-slate-100" title={job.relative_path}>
+                          {job.relative_path}
+                        </p>
+                        <p className="mt-0.5 text-xs text-slate-400">
+                          {job.library_name || `Library #${job.library_id}`} ·{" "}
+                          <span className="text-slate-300">
+                            {job.assigned_node_name || job.assigned_node_id}
+                          </span>
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {job.encoder_used && (
+                          <span className="rounded-md bg-indigo-500/15 px-2 py-0.5 font-mono text-xs font-medium text-indigo-300">
+                            {job.encoder_used}
+                          </span>
+                        )}
+                        <span className={`rounded-md px-2 py-0.5 text-xs font-medium capitalize ${stageBadgeClass}`}>
+                          {stageLabel}
+                        </span>
+                      </div>
                     </div>
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
-                      <div
-                        className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-sky-400 transition-all duration-300"
-                        style={{ width: `${Math.min(100, Math.max(2, job.progress_percent))}%` }}
-                      />
+
+                    <div className="mt-3">
+                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs tabular-nums">
+                        <span className="font-mono text-slate-300">
+                          {job.progress_percent.toFixed(1)}%
+                          {isTransfer && (job.transfer_total_bytes ?? 0) > 0 && (
+                            <span className="ml-2 text-slate-400">
+                              ({formatBytes(job.transfer_bytes ?? 0)} /{" "}
+                              {formatBytes(job.transfer_total_bytes ?? 0)})
+                            </span>
+                          )}
+                        </span>
+                        <span className="font-mono text-slate-400">
+                          {isTransfer
+                            ? formatSpeed(job.transfer_bytes_per_sec ?? 0)
+                            : job.fps > 0
+                            ? `${job.fps.toFixed(1)} fps`
+                            : "—"}
+                          {" · "}ETA {job.eta_sec > 0 ? formatDuration(job.eta_sec) : "—"}
+                        </span>
+                      </div>
+                      <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                        <div
+                          className={`h-full rounded-full bg-gradient-to-r transition-all duration-300 ${barClass}`}
+                          style={{ width: `${Math.min(100, Math.max(2, job.progress_percent))}%` }}
+                        />
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

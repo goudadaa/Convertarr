@@ -403,6 +403,9 @@ func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	for i := range jobs {
+		s.hub.EnrichJob(&jobs[i])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"jobs":  jobs,
 		"total": total,
@@ -424,6 +427,7 @@ func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	s.hub.EnrichJob(job)
 	writeJSON(w, http.StatusOK, job)
 }
 

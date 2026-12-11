@@ -210,7 +210,7 @@ func (s *Scanner) processFile(
 	if existing != nil {
 		switch existing.Status {
 		case protocol.JobStatusPending, protocol.JobStatusAssigned, protocol.JobStatusTransferring,
-			protocol.JobStatusEncoding, protocol.JobStatusVerifying:
+			protocol.JobStatusEncoding, protocol.JobStatusVerifying, protocol.JobStatusUploading:
 			return false, false
 		case protocol.JobStatusCompleted, protocol.JobStatusSkipped:
 			if existing.SourceSizeBytes == size && existing.SourceMtime == mtime && !existing.ForceEncode {

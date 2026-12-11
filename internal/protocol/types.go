@@ -29,6 +29,7 @@ const (
 	JobStatusTransferring JobStatus = "transferring"
 	JobStatusEncoding     JobStatus = "encoding"
 	JobStatusVerifying    JobStatus = "verifying"
+	JobStatusUploading    JobStatus = "uploading"
 	JobStatusCompleted    JobStatus = "completed"
 	JobStatusSkipped      JobStatus = "skipped"
 	JobStatusFailed       JobStatus = "failed"
@@ -134,6 +135,9 @@ type Job struct {
 	ProgressPercent    float64   `json:"progress_percent"`
 	FPS                float64   `json:"fps"`
 	ETASec             int       `json:"eta_sec"`
+	TransferBytes      int64     `json:"transfer_bytes,omitempty"`
+	TransferTotalBytes int64     `json:"transfer_total_bytes,omitempty"`
+	TransferBytesPerSec float64  `json:"transfer_bytes_per_sec,omitempty"`
 	RetryCount         int       `json:"retry_count"`
 	ErrorMessage       string    `json:"error_message"`
 	CreatedAt          time.Time `json:"created_at"`
@@ -204,10 +208,13 @@ type NodeWSMessage struct {
 	ActiveCPU       int               `json:"active_cpu,omitempty"`
 	JobID           int64             `json:"job_id,omitempty"`
 	JobStatus       JobStatus         `json:"job_status,omitempty"`
-	ProgressPercent float64           `json:"progress_percent,omitempty"`
-	FPS             float64           `json:"fps,omitempty"`
-	ETASec          int               `json:"eta_sec,omitempty"`
-	EncoderUsed     string            `json:"encoder_used,omitempty"`
+	ProgressPercent     float64           `json:"progress_percent,omitempty"`
+	FPS                 float64           `json:"fps,omitempty"`
+	ETASec              int               `json:"eta_sec,omitempty"`
+	TransferBytes       int64             `json:"transfer_bytes,omitempty"`
+	TransferTotalBytes  int64             `json:"transfer_total_bytes,omitempty"`
+	TransferBytesPerSec float64           `json:"transfer_bytes_per_sec,omitempty"`
+	EncoderUsed         string            `json:"encoder_used,omitempty"`
 	Config          *NodeConfigUpdate `json:"config,omitempty"`
 }
 

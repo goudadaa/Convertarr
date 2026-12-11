@@ -6,7 +6,7 @@ import {
   Search,
   Trash2,
 } from "lucide-react";
-import { api, formatBytes, formatDuration } from "../api";
+import { api, formatBytes, formatDuration, formatSpeed } from "../api";
 import type { Job, JobStatus, Library } from "../types";
 import { Modal } from "./Modal";
 
@@ -21,6 +21,7 @@ const ACTIVE_STATUSES = new Set<JobStatus>([
   "transferring",
   "encoding",
   "verifying",
+  "uploading",
 ]);
 
 const STATUS_TABS: { value: string; label: string }[] = [
@@ -224,16 +225,42 @@ export function JobsView({ libraries, wsRevision, lastJobUpdate }: JobsViewProps
                           </span>
                         )}
                       </div>
-                      {(job.status === "encoding" || job.status === "transferring") && (
-                        <div className="mt-1.5 flex items-center gap-2 text-[11px] text-slate-400 tabular-nums">
-                          <div className="h-1.5 w-24 overflow-hidden rounded-full bg-slate-800">
-                            <div
-                              className="h-full bg-indigo-500"
-                              style={{ width: `${Math.min(100, job.progress_percent)}%` }}
-                            />
+                      {(job.status === "encoding" ||
+                        job.status === "transferring" ||
+                        job.status === "uploading" ||
+                        job.status === "verifying") && (
+                        <div className="mt-1.5 space-y-1 text-[11px] text-slate-400 tabular-nums">
+                          <div className="flex items-center gap-2">
+                            <div className="h-1.5 w-24 overflow-hidden rounded-full bg-slate-800">
+                              <div
+                                className={`h-full ${
+                                  job.status === "transferring"
+                                    ? "bg-sky-500"
+                                    : job.status === "uploading"
+                                    ? "bg-emerald-500"
+                                    : job.status === "verifying"
+                                    ? "bg-violet-500"
+                                    : "bg-indigo-500"
+                                }`}
+                                style={{ width: `${Math.min(100, job.progress_percent)}%` }}
+                              />
+                            </div>
+                            <span>{job.progress_percent.toFixed(0)}%</span>
+                            {(job.status === "transferring" || job.status === "uploading") &&
+                              (job.transfer_bytes_per_sec ?? 0) > 0 && (
+                                <span>{formatSpeed(job.transfer_bytes_per_sec ?? 0)}</span>
+                              )}
+                            {job.status === "encoding" && job.fps > 0 && (
+                              <span>{job.fps.toFixed(0)} fps</span>
+                            )}
                           </div>
-                          <span>{job.progress_percent.toFixed(0)}%</span>
-                          {job.fps > 0 && <span>{job.fps.toFixed(0)} fps</span>}
+                          {(job.status === "transferring" || job.status === "uploading") &&
+                            (job.transfer_total_bytes ?? 0) > 0 && (
+                              <div className="font-mono text-[10px] text-slate-500">
+                                {formatBytes(job.transfer_bytes ?? 0)} /{" "}
+                                {formatBytes(job.transfer_total_bytes ?? 0)}
+                              </div>
+                            )}
                         </div>
                       )}
                     </td>
@@ -376,16 +403,23 @@ function StatusBadge({ status }: { status: JobStatus }) {
   const styles: Record<JobStatus, string> = {
     pending: "bg-sky-500/15 text-sky-300",
     assigned: "bg-indigo-500/15 text-indigo-300",
-    transferring: "bg-indigo-500/20 text-indigo-200",
+    transferring: "bg-sky-500/20 text-sky-200",
     encoding: "bg-indigo-500/25 text-indigo-200",
     verifying: "bg-violet-500/20 text-violet-200",
+    uploading: "bg-emerald-500/20 text-emerald-200",
     completed: "bg-emerald-500/15 text-emerald-300",
     skipped: "bg-slate-800 text-slate-300",
     failed: "bg-rose-500/15 text-rose-300",
   };
+  const label =
+    status === "transferring"
+      ? "Downloading"
+      : status === "uploading"
+      ? "Uploading"
+      : status;
   return (
     <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium capitalize ${styles[status]}`}>
-      {status}
+      {label}
     </span>
   );
 }

@@ -10,9 +10,75 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"convertarr/internal/protocol"
 )
+
+// TransferProgress describes live byte progress, speed, and ETA during HTTP download/upload.
+type TransferProgress struct {
+	BytesDone   int64
+	TotalBytes  int64
+	Percent     float64
+	BytesPerSec float64
+	ETASec      int
+}
+
+// ProgressFunc receives throttled TransferProgress updates.
+type ProgressFunc func(TransferProgress)
+
+type progressReader struct {
+	r          io.Reader
+	baseBytes  int64
+	totalBytes int64
+	readBytes  int64
+	started    time.Time
+	lastEmit   time.Time
+	onProgress ProgressFunc
+}
+
+func (pr *progressReader) Read(p []byte) (int, error) {
+	n, err := pr.r.Read(p)
+	if n > 0 {
+		pr.readBytes += int64(n)
+	}
+	now := time.Now()
+	if pr.onProgress != nil && (n > 0 && now.Sub(pr.lastEmit) >= 300*time.Millisecond || err == io.EOF) {
+		pr.lastEmit = now
+		pr.onProgress(pr.snapshot(now))
+	}
+	return n, err
+}
+
+func (pr *progressReader) snapshot(now time.Time) TransferProgress {
+	done := pr.baseBytes + pr.readBytes
+	total := pr.totalBytes
+	var pct float64
+	if total > 0 {
+		pct = (float64(done) / float64(total)) * 100.0
+		if pct > 100 {
+			pct = 100
+		}
+		if pct < 0 {
+			pct = 0
+		}
+	}
+	var speed float64
+	if elapsed := now.Sub(pr.started).Seconds(); elapsed > 0.05 && pr.readBytes > 0 {
+		speed = float64(pr.readBytes) / elapsed
+	}
+	var eta int
+	if total > done && speed > 0 {
+		eta = int(float64(total-done)/speed + 0.5)
+	}
+	return TransferProgress{
+		BytesDone:   done,
+		TotalBytes:  total,
+		Percent:     pct,
+		BytesPerSec: speed,
+		ETASec:      eta,
+	}
+}
 
 // ResolveMappedPath checks if any configured PathMapping translates controllerFullPath
 // to a locally readable file whose byte size matches expectedSize.
@@ -78,6 +144,19 @@ func DownloadSource(
 	scratchJobDir string,
 	expectedSize int64,
 ) (string, error) {
+	return DownloadSourceWithProgress(ctx, client, baseURL, apiKey, jobID, scratchJobDir, expectedSize, nil)
+}
+
+// DownloadSourceWithProgress downloads a job's source file with HTTP Range resume and progress callbacks.
+func DownloadSourceWithProgress(
+	ctx context.Context,
+	client *http.Client,
+	baseURL, apiKey string,
+	jobID int64,
+	scratchJobDir string,
+	expectedSize int64,
+	onProgress ProgressFunc,
+) (string, error) {
 	if err := os.MkdirAll(scratchJobDir, 0o755); err != nil {
 		return "", err
 	}
@@ -121,8 +200,10 @@ func DownloadSource(
 	}
 
 	var out *os.File
+	baseBytes := int64(0)
 	switch resp.StatusCode {
 	case http.StatusPartialContent:
+		baseBytes = existing
 		out, err = os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	case http.StatusOK:
 		out, err = os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
@@ -134,7 +215,26 @@ func DownloadSource(
 		return "", err
 	}
 
-	_, copyErr := io.Copy(out, resp.Body)
+	totalBytes := expectedSize
+	if totalBytes <= 0 && resp.ContentLength > 0 {
+		totalBytes = baseBytes + resp.ContentLength
+	}
+
+	var src io.Reader = resp.Body
+	if onProgress != nil {
+		pr := &progressReader{
+			r:          resp.Body,
+			baseBytes:  baseBytes,
+			totalBytes: totalBytes,
+			started:    time.Now(),
+			lastEmit:   time.Now(),
+			onProgress: onProgress,
+		}
+		onProgress(pr.snapshot(pr.started))
+		src = pr
+	}
+
+	_, copyErr := io.Copy(out, src)
 	closeErr := out.Close()
 	if copyErr != nil {
 		return "", copyErr
@@ -165,6 +265,18 @@ func UploadResult(
 	jobID int64,
 	outputPath, encoderUsed string,
 ) error {
+	return UploadResultWithProgress(ctx, client, baseURL, apiKey, jobID, outputPath, encoderUsed, nil)
+}
+
+// UploadResultWithProgress streams the encoded MKV file with live upload progress callbacks.
+func UploadResultWithProgress(
+	ctx context.Context,
+	client *http.Client,
+	baseURL, apiKey string,
+	jobID int64,
+	outputPath, encoderUsed string,
+	onProgress ProgressFunc,
+) error {
 	f, err := os.Open(outputPath)
 	if err != nil {
 		return err
@@ -176,8 +288,21 @@ func UploadResult(
 		return err
 	}
 
+	var bodyReader io.Reader = f
+	if onProgress != nil {
+		pr := &progressReader{
+			r:          f,
+			totalBytes: st.Size(),
+			started:    time.Now(),
+			lastEmit:   time.Now(),
+			onProgress: onProgress,
+		}
+		onProgress(pr.snapshot(pr.started))
+		bodyReader = pr
+	}
+
 	url := fmt.Sprintf("%s/api/jobs/%d/result", strings.TrimRight(baseURL, "/"), jobID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, f)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bodyReader)
 	if err != nil {
 		return err
 	}

@@ -51,7 +51,13 @@ const EMPTY_STATS: DashboardStats = {
   offline_nodes: 0,
 };
 
-const ACTIVE_STATUSES = new Set(["assigned", "transferring", "encoding", "verifying"]);
+const ACTIVE_STATUSES = new Set([
+  "assigned",
+  "transferring",
+  "encoding",
+  "verifying",
+  "uploading",
+]);
 
 export function App() {
   const [authState, setAuthState] = useState<{
