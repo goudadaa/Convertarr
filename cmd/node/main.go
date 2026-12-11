@@ -20,9 +20,11 @@ import (
 	"convertarr/internal/node"
 	"convertarr/internal/protocol"
 	"convertarr/internal/tray"
+	"convertarr/internal/updater"
 )
 
 func main() {
+	updater.CleanupOldBinary()
 	configFlag := flag.String("config", os.Getenv("CONVERTARR_CONFIG"), "Optional node.json config file path")
 	ctrlFlag := flag.String("controller", "", "Controller base URL (auto-discovered on LAN if omitted)")
 	apiKeyFlag := flag.String("api-key", "", "Cluster API key (auto-paired via Web UI if omitted)")
@@ -194,10 +196,23 @@ func main() {
 		activeWorker = w
 		workerMu.Unlock()
 
+		w.SetRestartCallback(func(exePath string) {
+			stop()
+			time.Sleep(250 * time.Millisecond)
+			if err := updater.RestartSelf(exePath, os.Args[1:]); err != nil {
+				log.Printf("[updater] restart failed: %v", err)
+				return
+			}
+			os.Exit(0)
+		})
+
 		w.SetStateCallback(func(s node.StateSnapshot) {
 			kind := tray.StatusOffline
 			summary := "Connecting..."
-			if s.Connected {
+			if s.Updating {
+				kind = tray.StatusConnecting
+				summary = "Updating node..."
+			} else if s.Connected {
 				if s.Paused {
 					kind = tray.StatusPaused
 					summary = "Paused"

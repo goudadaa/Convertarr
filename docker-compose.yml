@@ -26,6 +26,15 @@ services:
       # Mount your media directories below (adjust path to match your host/NAS)
       - ./media:/media
 
+  # Optional Watchtower for automatic container image updates from GHCR:
+  # watchtower:
+  #   image: containrrr/watchtower:latest
+  #   container_name: convertarr-watchtower
+  #   restart: unless-stopped
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock
+  #   command: --interval 21600 --cleanup convertarr-controller convertarr-node
+
   # Optional co-located worker node in Docker:
   # node:
   #   image: ghcr.io/goudadaa/convertarr-node:latest

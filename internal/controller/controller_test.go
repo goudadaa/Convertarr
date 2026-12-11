@@ -342,3 +342,68 @@ func TestBrowseFS(t *testing.T) {
 	}
 }
 
+func TestUpdateManagerAndNodeHashComparison(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := database.NewRepository(db)
+	hub := NewHub(repo)
+	sc := scanner.NewScanner(repo, hub)
+	binDir := t.TempDir()
+	nodeBin := filepath.Join(binDir, "node-linux-amd64")
+	if err := os.WriteFile(nodeBin, []byte("new-node-binary-v2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(repo, hub, sc, "upd-secret", "")
+	um := NewUpdateManager(repo, hub, "", binDir)
+	srv.SetUpdateManager(um)
+	srv.SetOnboardingOptions("http://127.0.0.1:8090", 8091, binDir)
+
+	if !um.AutoUpdateNodes() {
+		t.Fatal("expected AutoUpdateNodes default true")
+	}
+
+	outdatedNode := &protocol.Node{
+		ID:           "n-lin",
+		OS:           "linux",
+		Status:       protocol.NodeStatusOnline,
+		BinarySHA256: "0000000000000000000000000000000000000000000000000000000000000000",
+	}
+	needs, expected := um.NodeNeedsUpdate(outdatedNode)
+	if !needs || expected == "" {
+		t.Fatalf("expected outdated node to need update, got needs=%v sha=%q", needs, expected)
+	}
+
+	// Matching hash should not trigger update
+	upToDateNode := &protocol.Node{
+		ID:           "n-lin",
+		OS:           "linux",
+		Status:       protocol.NodeStatusOnline,
+		BinarySHA256: expected,
+	}
+	if needs2, _ := um.NodeNeedsUpdate(upToDateNode); needs2 {
+		t.Fatal("expected matching hash node not to need update")
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/updates/settings", strings.NewReader(`{"auto_update_nodes":false}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on PUT /api/updates/settings, got %d", resp.StatusCode)
+	}
+	if um.AutoUpdateNodes() {
+		t.Fatal("expected AutoUpdateNodes false after toggle")
+	}
+}
+

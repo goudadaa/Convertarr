@@ -126,8 +126,28 @@ export interface Node {
   active_gpu?: number;
   active_cpu?: number;
   storage?: NodeStorage;
+  version?: string;
+  binary_sha256?: string;
+  in_docker?: boolean;
+  update_available?: boolean;
+  updating?: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface UpdateStatus {
+  current_version: string;
+  commit?: string;
+  in_docker: boolean;
+  auto_update_nodes: boolean;
+  latest_version?: string;
+  update_available: boolean;
+  release_url?: string;
+  release_notes?: string;
+  checked_at?: string;
+  check_error?: string;
+  controller_updating: boolean;
+  hosted_node_hashes?: Record<string, string>;
 }
 
 export interface DashboardStats {
@@ -202,7 +222,8 @@ export interface UIWSMessage {
     | "stats_update"
     | "scan_status"
     | "pair_request"
-    | "pair_resolved";
+    | "pair_resolved"
+    | "update_status";
   job?: Job;
   job_id?: number;
   node?: Node;
@@ -214,4 +235,5 @@ export interface UIWSMessage {
   pending_pairs?: PendingPair[];
   pair?: PendingPair;
   pair_id?: string;
+  update_status?: UpdateStatus;
 }

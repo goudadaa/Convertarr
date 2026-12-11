@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  ArrowUpCircle,
   ChevronDown,
   ChevronUp,
   FolderGit2,
@@ -12,26 +13,68 @@ import {
   X,
 } from "lucide-react";
 import { api, formatBytes, formatRelativeTime } from "../api";
-import type { Capabilities, CourtesyRules, Node, PathMapping } from "../types";
+import type {
+  Capabilities,
+  CourtesyRules,
+  Node,
+  PathMapping,
+  UpdateStatus,
+} from "../types";
 
 interface NodesViewProps {
   nodes: Node[];
+  updateStatus: UpdateStatus | null;
   onRefresh: () => void;
+  onUpdateStatusChange: (s: UpdateStatus) => void;
 }
 
 const PROCESS_PRESETS = ["valorant", "steam", "cyberpunk", "diablo", "obs64", "blender"];
 
-export function NodesView({ nodes, onRefresh }: NodesViewProps) {
+export function NodesView({
+  nodes,
+  updateStatus,
+  onRefresh,
+  onUpdateStatusChange,
+}: NodesViewProps) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const outdatedCount = nodes.filter(
+    (n) => n.status !== "offline" && n.update_available && !n.in_docker && !n.updating
+  ).length;
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold text-slate-100">Worker Nodes</h2>
           <p className="text-xs text-slate-400">
             Configure concurrency slots, courtesy schedules, gaming process watchlists, and local path mappings.
           </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-3 py-1.5 text-xs text-slate-300">
+            <input
+              type="checkbox"
+              checked={updateStatus?.auto_update_nodes ?? true}
+              onChange={async (e) => {
+                const updated = await api.setUpdateSettings(e.target.checked);
+                onUpdateStatusChange(updated);
+              }}
+              className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950"
+            />
+            <span>Auto-update nodes when idle</span>
+          </label>
+          {outdatedCount > 0 && (
+            <button
+              type="button"
+              onClick={async () => {
+                await api.updateAllNodes();
+                onRefresh();
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+            >
+              <ArrowUpCircle className="h-3.5 w-3.5" /> Update All ({outdatedCount})
+            </button>
+          )}
         </div>
       </div>
 
@@ -164,6 +207,16 @@ function NodeCard({
               <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[11px] text-slate-400">
                 {node.os}/{node.arch}
               </span>
+              {node.version && (
+                <span className="rounded bg-slate-800/80 px-2 py-0.5 font-mono text-[11px] text-slate-400">
+                  {node.version}
+                </span>
+              )}
+              {node.in_docker && (
+                <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                  Docker
+                </span>
+              )}
               {node.capabilities.nvenc && (
                 <span className="rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
                   NVENC
@@ -240,6 +293,29 @@ function NodeCard({
         </div>
 
         <div className="flex items-center gap-3">
+          {node.updating && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 px-2.5 py-1 text-xs font-medium text-indigo-300">
+              Updating...
+            </span>
+          )}
+          {!node.updating && node.update_available && node.status !== "offline" && (
+            node.in_docker ? (
+              <span className="rounded-full bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-300">
+                Image outdated
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={async () => {
+                  await api.triggerNodeUpdate(node.id);
+                  onSaved();
+                }}
+                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500"
+              >
+                <ArrowUpCircle className="h-3.5 w-3.5" /> Update
+              </button>
+            )
+          )}
           {statusBadge()}
           <button
             type="button"

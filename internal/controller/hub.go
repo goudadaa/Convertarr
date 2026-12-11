@@ -30,15 +30,24 @@ type liveTransfer struct {
 	BytesPerSec float64
 }
 
+type liveNodeMeta struct {
+	Version      string
+	BinarySHA256 string
+	InDocker     bool
+	Updating     bool
+}
+
 // Hub manages real-time WebSocket connections for worker nodes (/ws/node) and browser UI (/ws/ui).
 type Hub struct {
 	repo    *database.Repository
 	pairing *PairingManager
+	updater *UpdateManager
 
 	mu           sync.RWMutex
 	nodeConns    map[string]*wsClient[protocol.NodeWSMessage]
 	nodeSlots    map[string][2]int // [activeGPU, activeCPU]
 	nodeStorage  map[string]protocol.NodeStorage
+	nodeMeta     map[string]liveNodeMeta
 	jobTransfers map[int64]liveTransfer
 	uiConns      map[*wsClient[protocol.UIWSMessage]]struct{}
 	lastProgress map[int64]time.Time
@@ -50,6 +59,7 @@ func NewHub(repo *database.Repository) *Hub {
 		nodeConns:    make(map[string]*wsClient[protocol.NodeWSMessage]),
 		nodeSlots:    make(map[string][2]int),
 		nodeStorage:  make(map[string]protocol.NodeStorage),
+		nodeMeta:     make(map[string]liveNodeMeta),
 		jobTransfers: make(map[int64]liveTransfer),
 		uiConns:      make(map[*wsClient[protocol.UIWSMessage]]struct{}),
 		lastProgress: make(map[int64]time.Time),
@@ -58,6 +68,10 @@ func NewHub(repo *database.Repository) *Hub {
 
 func (h *Hub) SetPairingManager(pm *PairingManager) {
 	h.pairing = pm
+}
+
+func (h *Hub) SetUpdateManager(um *UpdateManager) {
+	h.updater = um
 }
 
 func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
@@ -109,6 +123,12 @@ func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 			if msg.Storage != nil {
 				h.nodeStorage[msg.NodeID] = *msg.Storage
 			}
+			h.nodeMeta[msg.NodeID] = liveNodeMeta{
+				Version:      msg.Version,
+				BinarySHA256: msg.BinarySHA256,
+				InDocker:     msg.InDocker,
+				Updating:     false,
+			}
 			h.mu.Unlock()
 
 			// Send authoritative config from Controller SQLite immediately upon registration.
@@ -122,6 +142,7 @@ func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 			})
 			h.EmitNodeUpdate(node)
 			h.EmitStatsUpdate()
+			h.maybeAutoUpdateNode(node)
 
 		case "heartbeat", "status":
 			nodeID := msg.NodeID
@@ -148,6 +169,7 @@ func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 			if node, err := h.repo.GetNode(nodeID); err == nil {
 				h.EnrichNode(node)
 				h.EmitNodeUpdate(node)
+				h.maybeAutoUpdateNode(node)
 			}
 			if msg.Type == "status" {
 				h.EmitStatsUpdate()
@@ -271,6 +293,7 @@ func (h *Hub) EnrichNode(node *protocol.Node) {
 	h.mu.RLock()
 	slots, ok := h.nodeSlots[node.ID]
 	st, hasSt := h.nodeStorage[node.ID]
+	meta, hasMeta := h.nodeMeta[node.ID]
 	h.mu.RUnlock()
 	if ok {
 		node.ActiveGPU = slots[0]
@@ -280,6 +303,61 @@ func (h *Hub) EnrichNode(node *protocol.Node) {
 		copySt := st
 		node.Storage = &copySt
 	}
+	if hasMeta {
+		node.Version = meta.Version
+		node.BinarySHA256 = meta.BinarySHA256
+		node.InDocker = meta.InDocker
+		node.Updating = meta.Updating
+	}
+	if h.updater != nil {
+		needs, _ := h.updater.NodeNeedsUpdate(node)
+		node.UpdateAvailable = needs
+	}
+}
+
+func (h *Hub) maybeAutoUpdateNode(node *protocol.Node) {
+	if h.updater == nil || node == nil || node.InDocker || node.Updating {
+		return
+	}
+	if !h.updater.AutoUpdateNodes() {
+		return
+	}
+	if needs, expectedSHA := h.updater.NodeNeedsUpdate(node); needs {
+		h.SendNodeSelfUpdate(node.ID, expectedSHA)
+	}
+}
+
+func (h *Hub) SendNodeSelfUpdate(nodeID, expectedSHA string) bool {
+	h.mu.Lock()
+	client := h.nodeConns[nodeID]
+	if client == nil {
+		h.mu.Unlock()
+		return false
+	}
+	meta := h.nodeMeta[nodeID]
+	if meta.Updating {
+		h.mu.Unlock()
+		return false
+	}
+	meta.Updating = true
+	h.nodeMeta[nodeID] = meta
+	h.mu.Unlock()
+
+	h.sendToNode(client, protocol.NodeWSMessage{
+		Type:           "self_update",
+		ExpectedSHA256: expectedSHA,
+	})
+	if node, err := h.repo.GetNode(nodeID); err == nil {
+		h.EmitNodeUpdate(node)
+	}
+	return true
+}
+
+func (h *Hub) EmitUpdateStatus(st protocol.UpdateStatus) {
+	h.broadcastUI(protocol.UIWSMessage{
+		Type:         "update_status",
+		UpdateStatus: &st,
+	})
 }
 
 func (h *Hub) UpdateNodeStorage(nodeID string, st *protocol.NodeStorage) {
@@ -365,6 +443,7 @@ func (h *Hub) EmitNodeDeleted(nodeID string) {
 	h.mu.Lock()
 	delete(h.nodeSlots, nodeID)
 	delete(h.nodeStorage, nodeID)
+	delete(h.nodeMeta, nodeID)
 	h.mu.Unlock()
 	h.broadcastUI(protocol.UIWSMessage{
 		Type:   "node_deleted",

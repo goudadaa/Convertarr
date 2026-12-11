@@ -9,6 +9,7 @@ import type {
   Node,
   PathMapping,
   PendingPair,
+  UpdateStatus,
 } from "./types";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -89,6 +90,22 @@ export const api = {
     request<{ deleted: boolean }>(`/api/nodes/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+  triggerNodeUpdate: (id: string) =>
+    request<{ updating: boolean }>(`/api/nodes/${encodeURIComponent(id)}/update`, {
+      method: "POST",
+    }),
+
+  getUpdates: () => request<UpdateStatus>("/api/updates"),
+  checkUpdates: () => request<UpdateStatus>("/api/updates/check", { method: "POST" }),
+  setUpdateSettings: (autoUpdateNodes: boolean) =>
+    request<UpdateStatus>("/api/updates/settings", {
+      method: "PUT",
+      body: JSON.stringify({ auto_update_nodes: autoUpdateNodes }),
+    }),
+  updateController: () =>
+    request<{ restarting: boolean }>("/api/updates/controller", { method: "POST" }),
+  updateAllNodes: () =>
+    request<{ triggered: number }>("/api/updates/nodes", { method: "POST" }),
 
   listJobs: (params: {
     status?: string;

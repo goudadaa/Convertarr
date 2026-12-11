@@ -9,16 +9,19 @@ RUN npm run build
 # Stage 2: Build Go Controller + pre-built Worker Node binaries for 1-click download
 FROM golang:1-bookworm AS go-builder
 ENV GOTOOLCHAIN=auto
+ARG VERSION=dev
+ARG COMMIT=
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . ./
 RUN rm -rf ./web/dist
 COPY --from=web-builder /src/web/dist ./web/dist
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/convertarr-controller ./cmd/controller && \
+RUN LDFLAGS="-s -w -X convertarr/internal/version.Version=${VERSION} -X convertarr/internal/version.Commit=${COMMIT}" && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o /out/convertarr-controller ./cmd/controller && \
     mkdir -p /out/binaries && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/binaries/node-linux-amd64 ./cmd/node && \
-    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o /out/binaries/node-windows-amd64.exe ./cmd/node
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o /out/binaries/node-linux-amd64 ./cmd/node && \
+    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS} -H=windowsgui" -o /out/binaries/node-windows-amd64.exe ./cmd/node
 
 # Stage 3: Minimal runtime with ffmpeg/ffprobe
 FROM debian:bookworm-slim
@@ -40,7 +43,8 @@ ENV CONVERTARR_LISTEN=":8090" \
     CONVERTARR_SCAN_INTERVAL="5m" \
     CONVERTARR_DISCOVERY_PORT="8091" \
     CONVERTARR_NODE_BINARIES_DIR="/app/binaries" \
-    CONVERTARR_NO_BROWSER="1"
+    CONVERTARR_NO_BROWSER="1" \
+    CONVERTARR_IN_DOCKER="1"
 
 VOLUME ["/data", "/media"]
 EXPOSE 8090/tcp 8091/udp

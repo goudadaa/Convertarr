@@ -43,7 +43,15 @@ See [docker-compose.yml](docker-compose.yml) for `network_mode: host` (LAN auto-
 On Windows (PowerShell):
 ```powershell
 .\build.ps1
+# Or rebuild and restart the local Controller (which auto-pushes updates to connected bare-metal nodes):
+.\build.ps1 -Restart
 ```
+
+## Updating Controller & Nodes
+
+- **Native Controller (Windows / Linux)**: Checks GitHub Releases on startup and every 6 hours (plus a manual **Check** button in the sidebar). When a release tag (`vX.Y.Z`) is published, click **Update Controller Now** in the sidebar to download, SHA-256 verify, swap, and restart automatically.
+- **Bare-Metal Worker Nodes (Windows / Linux LXC)**: Whenever the Controller hosts a newer worker binary (from a GitHub Release update or `.\build.ps1 -Restart`), connected nodes automatically stop claiming new jobs, finish any active encode, download + SHA-256 verify the new binary over `/api/bootstrap/binary/...`, swap it in-place, and restart. Toggle **Auto-update nodes when idle** or use manual **Update** / **Update All** buttons under **Nodes**.
+- **Docker / Portainer**: Update images via Portainer **Re-pull image and redeploy** or uncomment the **Watchtower** service in [docker-compose.yml](docker-compose.yml).
 
 On Linux/macOS (`make`):
 ```sh

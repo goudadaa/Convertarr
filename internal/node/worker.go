@@ -23,6 +23,8 @@ import (
 	"convertarr/internal/courtesy"
 	"convertarr/internal/media"
 	"convertarr/internal/protocol"
+	"convertarr/internal/updater"
+	"convertarr/internal/version"
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
@@ -41,6 +43,7 @@ type StateSnapshot struct {
 	Connected    bool
 	Paused       bool
 	ManualPaused bool
+	Updating     bool
 	PauseReason  string
 	ActiveJobs   int
 	NodeName     string
@@ -64,12 +67,15 @@ type Worker struct {
 	pathMappings   []protocol.PathMapping
 	courtesyPaused bool
 	manualPaused   bool
+	updating       bool
 	courtesyReason string
 	connected      bool
 	activeGPU      int
 	activeCPU      int
 	activeJobs     map[int64]*activeJobEntry
 	onStateChange  func(StateSnapshot)
+	onRestart      func(exePath string)
+	runCtx         context.Context
 
 	wsMu    sync.Mutex
 	wsConn  *websocket.Conn
@@ -124,6 +130,12 @@ func (w *Worker) SetStateCallback(fn func(StateSnapshot)) {
 	w.onStateChange = fn
 	w.mu.Unlock()
 	w.emitState()
+}
+
+func (w *Worker) SetRestartCallback(fn func(exePath string)) {
+	w.mu.Lock()
+	w.onRestart = fn
+	w.mu.Unlock()
 }
 
 func (w *Worker) IsManualPaused() bool {
@@ -219,6 +231,7 @@ func (w *Worker) emitState() {
 		Connected:    w.connected,
 		Paused:       w.courtesyPaused || w.manualPaused,
 		ManualPaused: w.manualPaused,
+		Updating:     w.updating,
 		PauseReason:  w.effectivePauseReasonLocked(),
 		ActiveJobs:   len(w.activeJobs),
 		NodeName:     w.cfg.Name,
@@ -228,6 +241,10 @@ func (w *Worker) emitState() {
 }
 
 func (w *Worker) Run(ctx context.Context) error {
+	w.mu.Lock()
+	w.runCtx = ctx
+	w.mu.Unlock()
+
 	det := w.detectedCaps
 	if !det.NVENC && !det.QSV && !det.CPU {
 		log.Printf("[node %s] probing hardware encoders...", w.cfg.Name)
@@ -440,6 +457,9 @@ func (w *Worker) connectAndServeWS(ctx context.Context) error {
 		ActiveGPU:    activeGPU,
 		ActiveCPU:    activeCPU,
 		Storage:      MeasureScratchStorage(w.cfg.ScratchDir),
+		Version:      version.Version,
+		BinarySHA256: version.SelfBinarySHA256(),
+		InDocker:     version.IsRunningInDocker(),
 	})
 	if paused {
 		w.sendWS(protocol.NodeWSMessage{
@@ -507,6 +527,79 @@ func (w *Worker) handleIncomingWS(msg protocol.NodeWSMessage) {
 			}
 		}
 		w.mu.Unlock()
+
+	case "self_update":
+		go w.performSelfUpdate(msg.ExpectedSHA256)
+	}
+}
+
+func (w *Worker) performSelfUpdate(expectedSHA string) {
+	if version.IsRunningInDocker() {
+		log.Printf("[updater] ignoring self_update inside Docker container")
+		return
+	}
+
+	w.mu.Lock()
+	if w.updating {
+		w.mu.Unlock()
+		return
+	}
+	w.updating = true
+	ctx := w.runCtx
+	restartFn := w.onRestart
+	w.mu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	w.emitState()
+	log.Printf("[updater] update requested; draining active jobs before swapping binary...")
+
+	// Wait gracefully for any active encodes to finish.
+	for {
+		w.mu.RLock()
+		activeCount := len(w.activeJobs)
+		w.mu.RUnlock()
+		if activeCount == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+
+	dlURL := fmt.Sprintf("%s/api/bootstrap/binary/%s", strings.TrimRight(w.cfg.ControllerURL, "/"), runtime.GOOS)
+	dlCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+
+	tmpPath, err := updater.DownloadAndVerify(dlCtx, w.httpClient, dlURL, w.cfg.APIKey, w.cfg.ScratchDir, expectedSHA)
+	if err != nil {
+		log.Printf("[updater] download failed: %v", err)
+		w.mu.Lock()
+		w.updating = false
+		w.mu.Unlock()
+		w.emitState()
+		w.triggerClaim()
+		return
+	}
+
+	exePath, err := updater.ApplyBinarySwap(tmpPath)
+	if err != nil {
+		log.Printf("[updater] binary swap failed: %v", err)
+		_ = os.Remove(tmpPath)
+		w.mu.Lock()
+		w.updating = false
+		w.mu.Unlock()
+		w.emitState()
+		w.triggerClaim()
+		return
+	}
+
+	log.Printf("[updater] updated binary at %s; restarting...", exePath)
+	if restartFn != nil {
+		restartFn(exePath)
 	}
 }
 
@@ -597,7 +690,7 @@ func (w *Worker) reserveSlot() (encoder string, isGPU bool, ok bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if !w.connected || w.courtesyPaused || w.manualPaused {
+	if !w.connected || w.courtesyPaused || w.manualPaused || w.updating {
 		return "", false, false
 	}
 

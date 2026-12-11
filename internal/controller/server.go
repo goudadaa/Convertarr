@@ -25,6 +25,7 @@ type Server struct {
 	scanner       *scanner.Scanner
 	auth          *AuthManager
 	pairing       *PairingManager
+	updater       *UpdateManager
 	apiKey        string
 	lanURL        string
 	discoveryPort int
@@ -51,6 +52,14 @@ func (s *Server) SetOnboardingOptions(lanURL string, discoveryPort int, binaries
 	s.lanURL = strings.TrimRight(lanURL, "/")
 	s.discoveryPort = discoveryPort
 	s.binariesDir = binariesDir
+	if s.updater != nil {
+		s.updater.SetBinariesDir(binariesDir)
+	}
+}
+
+func (s *Server) SetUpdateManager(um *UpdateManager) {
+	s.updater = um
+	s.hub.SetUpdateManager(um)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -116,6 +125,13 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/nodes", s.auth.RequireUIAuth(s.handleListNodes))
 	mux.HandleFunc("PUT /api/nodes/{id}", s.auth.RequireUIAuth(s.handleUpdateNode))
 	mux.HandleFunc("DELETE /api/nodes/{id}", s.auth.RequireUIAuth(s.handleDeleteNode))
+	mux.HandleFunc("POST /api/nodes/{id}/update", s.auth.RequireUIAuth(s.handleUpdateSingleNode))
+
+	mux.HandleFunc("GET /api/updates", s.auth.RequireUIAuth(s.handleGetUpdates))
+	mux.HandleFunc("POST /api/updates/check", s.auth.RequireUIAuth(s.handleCheckUpdates))
+	mux.HandleFunc("PUT /api/updates/settings", s.auth.RequireUIAuth(s.handleSetUpdateSettings))
+	mux.HandleFunc("POST /api/updates/controller", s.auth.RequireUIAuth(s.handleUpdateController))
+	mux.HandleFunc("POST /api/updates/nodes", s.auth.RequireUIAuth(s.handleUpdateAllNodes))
 
 	mux.HandleFunc("GET /api/jobs", s.auth.RequireUIAuth(s.handleListJobs))
 	mux.HandleFunc("GET /api/jobs/{id}", s.auth.RequireUIAuth(s.handleGetJob))
@@ -381,6 +397,75 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	s.hub.EmitNodeDeleted(id)
 	s.hub.EmitStatsUpdate()
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleGetUpdates(w http.ResponseWriter, r *http.Request) {
+	if s.updater == nil {
+		writeJSON(w, http.StatusOK, protocol.UpdateStatus{})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.updater.Status())
+}
+
+func (s *Server) handleCheckUpdates(w http.ResponseWriter, r *http.Request) {
+	if s.updater == nil {
+		writeJSON(w, http.StatusOK, protocol.UpdateStatus{})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.updater.CheckNow(r.Context()))
+}
+
+func (s *Server) handleSetUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	if s.updater == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "updater not initialized")
+		return
+	}
+	var req struct {
+		AutoUpdateNodes bool `json:"auto_update_nodes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := s.updater.SetAutoUpdateNodes(req.AutoUpdateNodes); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.updater.Status())
+}
+
+func (s *Server) handleUpdateController(w http.ResponseWriter, r *http.Request) {
+	if s.updater == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "updater not initialized")
+		return
+	}
+	if err := s.updater.TriggerControllerSelfUpdate(r.Context()); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"restarting": true})
+}
+
+func (s *Server) handleUpdateSingleNode(w http.ResponseWriter, r *http.Request) {
+	if s.updater == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "updater not initialized")
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.updater.TriggerNodeUpdate(id); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"updating": true})
+}
+
+func (s *Server) handleUpdateAllNodes(w http.ResponseWriter, r *http.Request) {
+	if s.updater == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "updater not initialized")
+		return
+	}
+	count := s.updater.TriggerAllOutdatedNodes()
+	writeJSON(w, http.StatusOK, map[string]int{"triggered": count})
 }
 
 func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {

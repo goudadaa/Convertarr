@@ -38,10 +38,11 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           mkdir -p dist
-          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/controller-linux-amd64 ./cmd/controller
-          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/node-linux-amd64 ./cmd/node
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/controller-windows-amd64.exe ./cmd/controller
-          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/node-windows-amd64.exe ./cmd/node
+          LDFLAGS="-s -w -X convertarr/internal/version.Version=${{ github.ref_name }} -X convertarr/internal/version.Commit=${{ github.sha }}"
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/controller-linux-amd64 ./cmd/controller
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/node-linux-amd64 ./cmd/node
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/controller-windows-amd64.exe ./cmd/controller
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS} -H=windowsgui" -o dist/node-windows-amd64.exe ./cmd/node
           (cd dist && sha256sum * > checksums.txt)
 
       - name: Publish GitHub Release

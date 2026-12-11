@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  ArrowUpCircle,
   Check,
   Film,
   FolderOpen,
@@ -30,6 +31,7 @@ import type {
   PendingPair,
   ScanStatusEvent,
   UIWSMessage,
+  UpdateStatus,
 } from "./types";
 
 type Tab = "dashboard" | "nodes" | "libraries" | "jobs";
@@ -76,6 +78,9 @@ export function App() {
   const [wsRevision, setWsRevision] = useState(0);
   const [lastJobUpdate, setLastJobUpdate] = useState<Job | null>(null);
   const [settings, setSettings] = useState<ClusterSettings | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateError, setUpdateError] = useState("");
   const [pendingPairs, setPendingPairs] = useState<PendingPair[]>([]);
   const [addNodeOpen, setAddNodeOpen] = useState(false);
 
@@ -98,18 +103,20 @@ export function App() {
 
   const loadInitialData = useCallback(async () => {
     try {
-      const [s, n, l, cfg, pairs] = await Promise.all([
+      const [s, n, l, cfg, pairs, upd] = await Promise.all([
         api.getStats(),
         api.listNodes(),
         api.listLibraries(),
         api.getSettings(),
         api.listPendingPairs(),
+        api.getUpdates(),
       ]);
       setStats(s);
       setNodes(n);
       setLibraries(l);
       setSettings(cfg);
       setPendingPairs(pairs);
+      setUpdateStatus(upd);
     } catch {
       // handled by auth/WS
     }
@@ -226,6 +233,11 @@ export function App() {
                 if (!s.scanning) {
                   setWsRevision((r) => r + 1);
                 }
+              }
+              break;
+            case "update_status":
+              if (msg.update_status) {
+                setUpdateStatus(msg.update_status);
               }
               break;
           }
@@ -353,6 +365,73 @@ export function App() {
               <LogOut className="h-3.5 w-3.5" /> Sign Out
             </button>
           )}
+          <div className="hidden items-center justify-between border-t border-slate-800/80 pt-3 text-[11px] text-slate-500 md:flex">
+            <span className="truncate font-mono" title={updateStatus?.commit || ""}>
+              {updateStatus?.current_version || "dev"}
+              {updateStatus?.in_docker ? " (Docker)" : ""}
+            </span>
+            <button
+              type="button"
+              disabled={checkingUpdates}
+              onClick={async () => {
+                setCheckingUpdates(true);
+                setUpdateError("");
+                try {
+                  setUpdateStatus(await api.checkUpdates());
+                } catch (err) {
+                  setUpdateError(err instanceof Error ? err.message : "Update check failed");
+                } finally {
+                  setCheckingUpdates(false);
+                }
+              }}
+              title="Check GitHub Releases for updates"
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+            >
+              <RefreshCw className={`h-3 w-3 ${checkingUpdates ? "animate-spin" : ""}`} />
+              Check
+            </button>
+          </div>
+          {updateStatus?.update_available && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-[11px] text-emerald-200">
+              <div className="flex items-center justify-between font-semibold">
+                <span className="inline-flex items-center gap-1">
+                  <ArrowUpCircle className="h-3.5 w-3.5" /> {updateStatus.latest_version} available
+                </span>
+                {updateStatus.release_url && (
+                  <a
+                    href={updateStatus.release_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline hover:text-white"
+                  >
+                    Notes
+                  </a>
+                )}
+              </div>
+              {updateStatus.in_docker ? (
+                <p className="mt-1 text-slate-300">
+                  Pull latest GHCR image or enable Watchtower to update.
+                </p>
+              ) : (
+                <button
+                  type="button"
+                  disabled={updateStatus.controller_updating}
+                  onClick={async () => {
+                    setUpdateError("");
+                    try {
+                      await api.updateController();
+                    } catch (err) {
+                      setUpdateError(err instanceof Error ? err.message : "Update failed");
+                    }
+                  }}
+                  className="mt-2 w-full rounded-lg bg-emerald-600 px-2.5 py-1.5 font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+                >
+                  {updateStatus.controller_updating ? "Updating & Restarting..." : "Update Controller Now"}
+                </button>
+              )}
+              {updateError && <p className="mt-1 text-rose-300">{updateError}</p>}
+            </div>
+          )}
         </div>
       </aside>
 
@@ -438,7 +517,14 @@ export function App() {
               onNavigate={(next) => setTab(next)}
             />
           )}
-          {tab === "nodes" && <NodesView nodes={nodes} onRefresh={loadInitialData} />}
+          {tab === "nodes" && (
+            <NodesView
+              nodes={nodes}
+              updateStatus={updateStatus}
+              onRefresh={loadInitialData}
+              onUpdateStatusChange={setUpdateStatus}
+            />
+          )}
           {tab === "libraries" && (
             <LibrariesView
               libraries={libraries}

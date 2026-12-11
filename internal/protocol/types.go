@@ -154,21 +154,26 @@ type NodeStorage struct {
 
 // Node represents a connected or historical worker node.
 type Node struct {
-	ID            string        `json:"id"`
-	Name          string        `json:"name"`
-	OS            string        `json:"os"`
-	Arch          string        `json:"arch"`
-	Capabilities  Capabilities  `json:"capabilities"`
-	CourtesyRules CourtesyRules `json:"courtesy_rules"`
-	PathMappings  []PathMapping `json:"path_mappings"`
-	Status        NodeStatus    `json:"status"`
-	PauseReason   string        `json:"pause_reason"`
-	LastHeartbeat time.Time     `json:"last_heartbeat"`
-	ActiveGPU     int           `json:"active_gpu,omitempty"`
-	ActiveCPU     int           `json:"active_cpu,omitempty"`
-	Storage       *NodeStorage  `json:"storage,omitempty"`
-	CreatedAt     time.Time     `json:"created_at"`
-	UpdatedAt     time.Time     `json:"updated_at"`
+	ID              string        `json:"id"`
+	Name            string        `json:"name"`
+	OS              string        `json:"os"`
+	Arch            string        `json:"arch"`
+	Capabilities    Capabilities  `json:"capabilities"`
+	CourtesyRules   CourtesyRules `json:"courtesy_rules"`
+	PathMappings    []PathMapping `json:"path_mappings"`
+	Status          NodeStatus    `json:"status"`
+	PauseReason     string        `json:"pause_reason"`
+	LastHeartbeat   time.Time     `json:"last_heartbeat"`
+	ActiveGPU       int           `json:"active_gpu,omitempty"`
+	ActiveCPU       int           `json:"active_cpu,omitempty"`
+	Storage         *NodeStorage  `json:"storage,omitempty"`
+	Version         string        `json:"version,omitempty"`
+	BinarySHA256    string        `json:"binary_sha256,omitempty"`
+	InDocker        bool          `json:"in_docker,omitempty"`
+	UpdateAvailable bool          `json:"update_available,omitempty"`
+	Updating        bool          `json:"updating,omitempty"`
+	CreatedAt       time.Time     `json:"created_at"`
+	UpdatedAt       time.Time     `json:"updated_at"`
 }
 
 // ClaimRequest is sent by a worker node requesting the next pending job.
@@ -205,19 +210,23 @@ type NodeConfigUpdate struct {
 
 // NodeWSMessage is the envelope exchanged on /ws/node.
 type NodeWSMessage struct {
-	Type            string            `json:"type"` // register, heartbeat, progress, status, config_update, job_cancel
-	NodeID          string            `json:"node_id,omitempty"`
-	Name            string            `json:"name,omitempty"`
-	OS              string            `json:"os,omitempty"`
-	Arch            string            `json:"arch,omitempty"`
-	Capabilities    *Capabilities     `json:"capabilities,omitempty"`
-	Status          NodeStatus        `json:"status,omitempty"`
-	PauseReason     string            `json:"pause_reason,omitempty"`
-	ActiveGPU       int               `json:"active_gpu,omitempty"`
-	ActiveCPU       int               `json:"active_cpu,omitempty"`
-	Storage         *NodeStorage      `json:"storage,omitempty"`
-	JobID           int64             `json:"job_id,omitempty"`
-	JobStatus       JobStatus         `json:"job_status,omitempty"`
+	Type                string            `json:"type"` // register, heartbeat, progress, status, config_update, job_cancel, self_update
+	NodeID              string            `json:"node_id,omitempty"`
+	Name                string            `json:"name,omitempty"`
+	OS                  string            `json:"os,omitempty"`
+	Arch                string            `json:"arch,omitempty"`
+	Capabilities        *Capabilities     `json:"capabilities,omitempty"`
+	Status              NodeStatus        `json:"status,omitempty"`
+	PauseReason         string            `json:"pause_reason,omitempty"`
+	ActiveGPU           int               `json:"active_gpu,omitempty"`
+	ActiveCPU           int               `json:"active_cpu,omitempty"`
+	Storage             *NodeStorage      `json:"storage,omitempty"`
+	Version             string            `json:"version,omitempty"`
+	BinarySHA256        string            `json:"binary_sha256,omitempty"`
+	InDocker            bool              `json:"in_docker,omitempty"`
+	ExpectedSHA256      string            `json:"expected_sha256,omitempty"`
+	JobID               int64             `json:"job_id,omitempty"`
+	JobStatus           JobStatus         `json:"job_status,omitempty"`
 	ProgressPercent     float64           `json:"progress_percent,omitempty"`
 	FPS                 float64           `json:"fps,omitempty"`
 	ETASec              int               `json:"eta_sec,omitempty"`
@@ -225,7 +234,23 @@ type NodeWSMessage struct {
 	TransferTotalBytes  int64             `json:"transfer_total_bytes,omitempty"`
 	TransferBytesPerSec float64           `json:"transfer_bytes_per_sec,omitempty"`
 	EncoderUsed         string            `json:"encoder_used,omitempty"`
-	Config          *NodeConfigUpdate `json:"config,omitempty"`
+	Config              *NodeConfigUpdate `json:"config,omitempty"`
+}
+
+// UpdateStatus describes Controller and Worker Node update availability.
+type UpdateStatus struct {
+	CurrentVersion    string            `json:"current_version"`
+	Commit            string            `json:"commit,omitempty"`
+	InDocker          bool              `json:"in_docker"`
+	AutoUpdateNodes   bool              `json:"auto_update_nodes"`
+	LatestVersion     string            `json:"latest_version,omitempty"`
+	UpdateAvailable   bool              `json:"update_available"`
+	ReleaseURL        string            `json:"release_url,omitempty"`
+	ReleaseNotes      string            `json:"release_notes,omitempty"`
+	CheckedAt         *time.Time        `json:"checked_at,omitempty"`
+	CheckError        string            `json:"check_error,omitempty"`
+	ControllerUpdating bool             `json:"controller_updating"`
+	HostedNodeHashes  map[string]string `json:"hosted_node_hashes,omitempty"`
 }
 
 // DashboardStats summarizes overall cluster progress and queue distribution.
@@ -293,7 +318,7 @@ type PendingPair struct {
 
 // UIWSMessage is broadcast to connected browser clients on /ws/ui.
 type UIWSMessage struct {
-	Type         string           `json:"type"` // snapshot, job_update, node_update, stats_update, scan_status, pair_request, pair_resolved
+	Type         string           `json:"type"` // snapshot, job_update, node_update, stats_update, scan_status, pair_request, pair_resolved, update_status
 	Job          *Job             `json:"job,omitempty"`
 	JobID        int64            `json:"job_id,omitempty"`
 	Node         *Node            `json:"node,omitempty"`
@@ -305,4 +330,5 @@ type UIWSMessage struct {
 	PendingPairs []PendingPair    `json:"pending_pairs,omitempty"`
 	Pair         *PendingPair     `json:"pair,omitempty"`
 	PairID       string           `json:"pair_id,omitempty"`
+	UpdateStatus *UpdateStatus    `json:"update_status,omitempty"`
 }

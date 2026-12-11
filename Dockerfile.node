@@ -1,11 +1,14 @@
 # Stage 1: Build Go Worker Node binary (zero-CGO)
 FROM golang:1-bookworm AS go-builder
 ENV GOTOOLCHAIN=auto
+ARG VERSION=dev
+ARG COMMIT=
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . ./
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/convertarr-node ./cmd/node
+RUN LDFLAGS="-s -w -X convertarr/internal/version.Version=${VERSION} -X convertarr/internal/version.Commit=${COMMIT}" && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o /out/convertarr-node ./cmd/node
 
 # Stage 2: Runtime with jellyfin-ffmpeg7 (Intel oneVPL/QSV + VAAPI + NVIDIA NVENC)
 FROM ubuntu:24.04
@@ -33,7 +36,8 @@ ENV PATH="/usr/lib/jellyfin-ffmpeg:${PATH}" \
     LIBVA_DRIVER_NAME=iHD \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,video,utility \
-    CONVERTARR_SCRATCH=/scratch
+    CONVERTARR_SCRATCH=/scratch \
+    CONVERTARR_IN_DOCKER="1"
 
 COPY --from=go-builder /out/convertarr-node /usr/local/bin/convertarr-node
 

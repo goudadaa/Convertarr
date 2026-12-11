@@ -20,6 +20,8 @@ import (
 	"convertarr/internal/database"
 	"convertarr/internal/discovery"
 	"convertarr/internal/scanner"
+	"convertarr/internal/updater"
+	"convertarr/internal/version"
 )
 
 type controllerFileConfig struct {
@@ -34,6 +36,7 @@ type controllerFileConfig struct {
 }
 
 func main() {
+	updater.CleanupOldBinary()
 	exeDir := executableDir()
 	defaultDB := filepath.Join(exeDir, "data", "convertarr.db")
 
@@ -122,10 +125,15 @@ func main() {
 	srv := controller.NewServer(repo, hub, sc, apiKey, uiPassword)
 	srv.SetOnboardingOptions(lanURL, discoveryPort, binariesDir)
 
+	githubRepo := envOrDefault("CONVERTARR_GITHUB_REPO", "goudadaa/Convertarr")
+	updMgr := controller.NewUpdateManager(repo, hub, githubRepo, binariesDir)
+	srv.SetUpdateManager(updMgr)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	go srv.StartLeaseReaper(ctx)
+	go updMgr.RunPeriodicCheck(ctx)
 	if discoveryPort > 0 && httpPort > 0 {
 		go func() {
 			log.Printf("[discovery] UDP LAN auto-discovery listening on :%d (advertising %s)", discoveryPort, lanURL)
@@ -151,8 +159,19 @@ func main() {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
+	updMgr.SetRestartHook(func(exePath string) {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = httpServer.Shutdown(shutCtx)
+		cancel()
+		if err := updater.RestartSelf(exePath, os.Args[1:]); err != nil {
+			log.Printf("[updater] restart failed: %v", err)
+			return
+		}
+		os.Exit(0)
+	})
+
 	go func() {
-		log.Printf("[controller] listening on %s | LAN URL: %s | UI auth: %v", listenAddr, lanURL, uiPassword != "")
+		log.Printf("[controller] version=%s listening on %s | LAN URL: %s | UI auth: %v", version.Version, listenAddr, lanURL, uiPassword != "")
 		if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server error: %v", err)
 		}
