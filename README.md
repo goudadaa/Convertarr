@@ -11,6 +11,38 @@ Convertarr is a cross-platform (Windows & Linux) distributed media transcoding s
 ## Zero-CLI Quick Start
 
 ### 1. Start the Central Controller
+
+**Option A — 1-Line Install from GitHub Releases (Recommended):**
+Requires at least one published GitHub Release tag (`v*`). Re-running upgrades the Controller and hosted worker binaries while preserving `data/convertarr.db` and `controller.json`.
+
+- **Linux / Proxmox LXC (Debian/Ubuntu + systemd):**
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/goudadaa/Convertarr/main/scripts/install-controller.sh | bash
+  # Optional overrides:
+  curl -fsSL https://raw.githubusercontent.com/goudadaa/Convertarr/main/scripts/install-controller.sh | CONVERTARR_LISTEN=":9090" CONVERTARR_UI_PASSWORD="secret" bash
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  irm https://raw.githubusercontent.com/goudadaa/Convertarr/main/scripts/install-controller.ps1 | iex
+  # Optional overrides:
+  $env:CONVERTARR_LISTEN=":9090"; irm https://raw.githubusercontent.com/goudadaa/Convertarr/main/scripts/install-controller.ps1 | iex
+  ```
+
+<details>
+<summary>Uninstall Controller (Linux / Windows)</summary>
+
+- **Linux (systemd):**
+  ```sh
+  systemctl disable --now convertarr-controller.service && rm -f /etc/systemd/system/convertarr-controller.service && systemctl daemon-reload && rm -rf /opt/convertarr-controller
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  Get-Process -Name "controller-windows-amd64" -ErrorAction SilentlyContinue | Stop-Process -Force; Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ConvertarrController" -ErrorAction SilentlyContinue; Remove-Item -Recurse -Force "$env:LOCALAPPDATA\ConvertarrController"
+  ```
+
+</details>
+
+**Option B — Manual Launch:**
 Double-click `dist/controller-windows-amd64.exe` (or run `./dist/controller-linux-amd64` on Linux):
 - Automatically creates `data/convertarr.db` and generates a cluster API key.
 - Opens **http://localhost:8090** automatically in your browser on Windows.
