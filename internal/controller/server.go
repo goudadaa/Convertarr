@@ -104,6 +104,7 @@ func (s *Server) routes() http.Handler {
 	// UI & Cluster APIs
 	mux.HandleFunc("GET /api/settings", s.auth.RequireUIAuth(s.handleGetSettings))
 	mux.HandleFunc("GET /api/stats", s.auth.RequireUIAuth(s.handleGetStats))
+	mux.HandleFunc("GET /api/fs/browse", s.auth.RequireUIAuth(s.handleBrowseFS))
 
 	mux.HandleFunc("GET /api/libraries", s.auth.RequireUIAuth(s.handleListLibraries))
 	mux.HandleFunc("POST /api/libraries", s.auth.RequireUIAuth(s.handleCreateLibrary))

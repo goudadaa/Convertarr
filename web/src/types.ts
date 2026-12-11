@@ -169,6 +169,18 @@ export interface ClusterSettings {
   };
 }
 
+export interface FSEntry {
+  name: string;
+  path: string;
+}
+
+export interface BrowseFSResponse {
+  current_path: string;
+  parent_path: string;
+  is_root: boolean;
+  entries: FSEntry[];
+}
+
 export interface UIWSMessage {
   type:
     | "snapshot"

@@ -68,6 +68,7 @@ export function App() {
   const [libraries, setLibraries] = useState<Library[]>([]);
   const [scanStatus, setScanStatus] = useState<Record<number, ScanStatusEvent>>({});
   const [wsRevision, setWsRevision] = useState(0);
+  const [lastJobUpdate, setLastJobUpdate] = useState<Job | null>(null);
   const [settings, setSettings] = useState<ClusterSettings | null>(null);
   const [pendingPairs, setPendingPairs] = useState<PendingPair[]>([]);
   const [addNodeOpen, setAddNodeOpen] = useState(false);
@@ -137,8 +138,16 @@ export function App() {
           switch (msg.type) {
             case "snapshot":
               if (msg.stats) setStats(msg.stats);
-              if (msg.active_jobs) setActiveJobs(msg.active_jobs);
-              if (msg.nodes) setNodes(msg.nodes);
+              if (msg.active_jobs) {
+                setActiveJobs([...msg.active_jobs].sort((a, b) => a.id - b.id));
+              }
+              if (msg.nodes) {
+                setNodes(
+                  [...msg.nodes].sort(
+                    (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)
+                  )
+                );
+              }
               if (msg.pending_pairs) setPendingPairs(msg.pending_pairs);
               break;
             case "pair_request":
@@ -163,7 +172,11 @@ export function App() {
                 const updated = msg.node;
                 setNodes((prev) => {
                   const idx = prev.findIndex((n) => n.id === updated.id);
-                  if (idx === -1) return [...prev, updated];
+                  if (idx === -1) {
+                    return [...prev, updated].sort(
+                      (a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)
+                    );
+                  }
                   const next = [...prev];
                   next[idx] = updated;
                   return next;
@@ -179,13 +192,19 @@ export function App() {
               if (msg.job) {
                 const updated = msg.job;
                 setActiveJobs((prev) => {
-                  const filtered = prev.filter((j) => j.id !== updated.id);
+                  const idx = prev.findIndex((j) => j.id === updated.id);
                   if (ACTIVE_STATUSES.has(updated.status)) {
-                    return [updated, ...filtered];
+                    if (idx !== -1) {
+                      const next = [...prev];
+                      next[idx] = updated;
+                      return next;
+                    }
+                    return [...prev, updated].sort((a, b) => a.id - b.id);
                   }
-                  return filtered;
+                  if (idx === -1) return prev;
+                  return prev.filter((j) => j.id !== updated.id);
                 });
-                setWsRevision((r) => r + 1);
+                setLastJobUpdate(updated);
               }
               break;
             case "job_deleted":
@@ -421,7 +440,13 @@ export function App() {
               onRefresh={loadInitialData}
             />
           )}
-          {tab === "jobs" && <JobsView libraries={libraries} wsRevision={wsRevision} />}
+          {tab === "jobs" && (
+            <JobsView
+              libraries={libraries}
+              wsRevision={wsRevision}
+              lastJobUpdate={lastJobUpdate}
+            />
+          )}
         </div>
       </main>
 

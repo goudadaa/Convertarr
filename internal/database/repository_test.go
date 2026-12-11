@@ -113,6 +113,15 @@ func TestRepositoryLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrNoPendingJob, got %v", err)
 	}
 
+	// Updating progress on j2 should keep ListActiveJobs stably ordered by id ASC
+	if _, err := repo.UpdateJobProgress(j2.ID, "node-1", protocol.JobStatusEncoding, 50.0, 60.0, 10, "hevc_nvenc"); err != nil {
+		t.Fatalf("UpdateJobProgress j2: %v", err)
+	}
+	active, err := repo.ListActiveJobs()
+	if err != nil || len(active) != 2 || active[0].ID != j1.ID || active[1].ID != j2.ID {
+		t.Fatalf("expected stable active job order [%d, %d], got %+v err=%v", j1.ID, j2.ID, active, err)
+	}
+
 	// Complete job 1 and verify stats
 	if _, err := repo.CompleteJob(j1.ID, 600, "movie1.mkv", 200, "hevc_nvenc"); err != nil {
 		t.Fatalf("CompleteJob: %v", err)

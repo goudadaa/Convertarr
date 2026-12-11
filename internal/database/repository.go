@@ -492,15 +492,16 @@ func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
 	query := jobSelectSQL + ` WHERE ` + whereClause + ` ORDER BY
 		CASE j.status
 			WHEN 'encoding' THEN 0
-			WHEN 'transferring' THEN 1
-			WHEN 'verifying' THEN 2
-			WHEN 'assigned' THEN 3
-			WHEN 'pending' THEN 4
-			WHEN 'failed' THEN 5
-			WHEN 'completed' THEN 6
-			ELSE 7
+			WHEN 'transferring' THEN 0
+			WHEN 'verifying' THEN 0
+			WHEN 'assigned' THEN 0
+			WHEN 'pending' THEN 1
+			WHEN 'failed' THEN 2
+			WHEN 'completed' THEN 3
+			ELSE 4
 		END,
-		j.updated_at DESC, j.id DESC
+		CASE WHEN j.status IN ('assigned','transferring','encoding','verifying','pending') THEN j.id ELSE 0 END ASC,
+		COALESCE(j.completed_at, j.updated_at) DESC, j.id DESC
 		LIMIT ? OFFSET ?`
 	queryArgs := append(append([]any{}, args...), limit, offset)
 
@@ -525,7 +526,7 @@ func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
 }
 
 func (r *Repository) ListActiveJobs() ([]protocol.Job, error) {
-	rows, err := r.db.Query(jobSelectSQL + ` WHERE j.status IN ('assigned','transferring','encoding','verifying') ORDER BY j.updated_at DESC, j.id ASC`)
+	rows, err := r.db.Query(jobSelectSQL + ` WHERE j.status IN ('assigned','transferring','encoding','verifying') ORDER BY j.id ASC`)
 	if err != nil {
 		return nil, err
 	}

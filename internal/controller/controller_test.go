@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -291,6 +292,52 @@ func TestPairingLifecycleAndBootstrap(t *testing.T) {
 		if r.StatusCode != http.StatusOK || !strings.Contains(string(b), ep.want) {
 			t.Fatalf("bootstrap %s failed (HTTP %d): %s", ep.path, r.StatusCode, string(b))
 		}
+	}
+}
+
+func TestBrowseFS(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := database.NewRepository(db)
+	hub := NewHub(repo)
+	sc := scanner.NewScanner(repo, hub)
+	srv := NewServer(repo, hub, sc, "fs-secret", "")
+
+	root := t.TempDir()
+	for _, sub := range []string{"Zebra", "alpha", ".hidden"} {
+		if err := os.MkdirAll(filepath.Join(root, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "file.mkv"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/fs/browse?path=" + url.QueryEscape(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	var out BrowseFSResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatal(err)
+	}
+	if out.CurrentPath != filepath.Clean(root) {
+		t.Fatalf("expected current_path %q, got %q", filepath.Clean(root), out.CurrentPath)
+	}
+	if len(out.Entries) != 2 || out.Entries[0].Name != "alpha" || out.Entries[1].Name != "Zebra" {
+		t.Fatalf("expected sorted subdirectories [alpha, Zebra], got %+v", out.Entries)
 	}
 }
 

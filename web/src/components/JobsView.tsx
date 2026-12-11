@@ -13,7 +13,15 @@ import { Modal } from "./Modal";
 interface JobsViewProps {
   libraries: Library[];
   wsRevision: number;
+  lastJobUpdate: Job | null;
 }
+
+const ACTIVE_STATUSES = new Set<JobStatus>([
+  "assigned",
+  "transferring",
+  "encoding",
+  "verifying",
+]);
 
 const STATUS_TABS: { value: string; label: string }[] = [
   { value: "all", label: "All" },
@@ -24,7 +32,7 @@ const STATUS_TABS: { value: string; label: string }[] = [
   { value: "failed", label: "Failed" },
 ];
 
-export function JobsView({ libraries, wsRevision }: JobsViewProps) {
+export function JobsView({ libraries, wsRevision, lastJobUpdate }: JobsViewProps) {
   const [status, setStatus] = useState("all");
   const [libraryId, setLibraryId] = useState(0);
   const [search, setSearch] = useState("");
@@ -52,6 +60,35 @@ export function JobsView({ libraries, wsRevision }: JobsViewProps) {
   useEffect(() => {
     loadJobs();
   }, [loadJobs, wsRevision]);
+
+  useEffect(() => {
+    if (!lastJobUpdate) return;
+    setInspectJob((cur) => (cur && cur.id === lastJobUpdate.id ? lastJobUpdate : cur));
+
+    let needsReload = false;
+    setJobs((prev) => {
+      const idx = prev.findIndex((j) => j.id === lastJobUpdate.id);
+      if (idx === -1) {
+        needsReload = true;
+        return prev;
+      }
+      const existing = prev[idx];
+      const sameBucket =
+        existing.status === lastJobUpdate.status ||
+        (ACTIVE_STATUSES.has(existing.status) && ACTIVE_STATUSES.has(lastJobUpdate.status));
+      if (!sameBucket) {
+        needsReload = true;
+        return prev;
+      }
+      const next = [...prev];
+      next[idx] = lastJobUpdate;
+      return next;
+    });
+
+    if (needsReload) {
+      loadJobs();
+    }
+  }, [lastJobUpdate, loadJobs]);
 
   const handleRetry = async (id: number) => {
     await api.retryJob(id);

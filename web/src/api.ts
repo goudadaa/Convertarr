@@ -1,4 +1,5 @@
 import type {
+  BrowseFSResponse,
   Capabilities,
   ClusterSettings,
   CourtesyRules,
@@ -45,6 +46,10 @@ export const api = {
     }),
   logout: () => request<{ authenticated: boolean }>("/api/auth/logout", { method: "POST" }),
   getSettings: () => request<ClusterSettings>("/api/settings"),
+  browseFS: (path?: string) => {
+    const qs = path ? `?path=${encodeURIComponent(path)}` : "";
+    return request<BrowseFSResponse>(`/api/fs/browse${qs}`);
+  },
   listPendingPairs: () => request<PendingPair[]>("/api/pair/pending"),
   approvePair: (id: string) =>
     request<{ approved: boolean; pair_id: string }>(`/api/pair/${encodeURIComponent(id)}/approve`, {
