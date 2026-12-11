@@ -122,3 +122,21 @@ func TestDownloadAndUploadWithProgress(t *testing.T) {
 		t.Fatal("uploaded bytes mismatch")
 	}
 }
+
+func TestMeasureScratchStorage(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "10")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "output.mkv"), make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	st := MeasureScratchStorage(dir)
+	if st == nil || st.TotalBytes <= 0 || st.FreeBytes <= 0 {
+		t.Fatalf("expected valid disk stats, got %+v", st)
+	}
+	if st.ScratchUsedBytes != 4096 {
+		t.Fatalf("expected ScratchUsedBytes=4096, got %d", st.ScratchUsedBytes)
+	}
+}

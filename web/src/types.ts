@@ -106,6 +106,12 @@ export interface Job {
   completed_at?: string;
 }
 
+export interface NodeStorage {
+  free_bytes: number;
+  total_bytes: number;
+  scratch_used_bytes: number;
+}
+
 export interface Node {
   id: string;
   name: string;
@@ -119,6 +125,7 @@ export interface Node {
   last_heartbeat: string;
   active_gpu?: number;
   active_cpu?: number;
+  storage?: NodeStorage;
   created_at: string;
   updated_at: string;
 }

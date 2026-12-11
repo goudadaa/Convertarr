@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   FolderGit2,
+  HardDrive,
   PauseCircle,
   Plus,
   Save,
@@ -10,7 +11,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { api, formatRelativeTime } from "../api";
+import { api, formatBytes, formatRelativeTime } from "../api";
 import type { Capabilities, CourtesyRules, Node, PathMapping } from "../types";
 
 interface NodesViewProps {
@@ -187,6 +188,54 @@ function NodeCard({
                 <span className="ml-2 text-amber-300">({node.pause_reason})</span>
               )}
             </p>
+            {node.storage && node.storage.total_bytes > 0 && (() => {
+              const { free_bytes, total_bytes, scratch_used_bytes } = node.storage;
+              const freePct = (free_bytes / total_bytes) * 100;
+              const usedPct = Math.min(100, Math.max(0, 100 - freePct));
+              const giB = 1024 * 1024 * 1024;
+              const isCritical = free_bytes < 5 * giB || freePct < 5;
+              const isWarning = !isCritical && (free_bytes < 20 * giB || freePct < 15);
+              const barColor = isCritical
+                ? "bg-rose-500"
+                : isWarning
+                ? "bg-amber-500"
+                : "bg-emerald-500";
+              return (
+                <div className="mt-2 flex flex-wrap items-center gap-2.5 text-xs tabular-nums">
+                  <span className="inline-flex items-center gap-1.5 text-slate-300">
+                    <HardDrive className="h-3.5 w-3.5 text-slate-400" />
+                    <span>
+                      <strong className="font-medium text-slate-100">
+                        {formatBytes(free_bytes)}
+                      </strong>{" "}
+                      free / {formatBytes(total_bytes)}
+                    </span>
+                    {scratch_used_bytes >= 1024 * 1024 && (
+                      <span className="text-slate-400">
+                        · {formatBytes(scratch_used_bytes)} active
+                      </span>
+                    )}
+                  </span>
+                  <div className="h-1.5 w-24 overflow-hidden rounded-full bg-slate-800">
+                    <div
+                      className={`h-full rounded-full transition-all ${barColor}`}
+                      style={{ width: `${usedPct}%` }}
+                    />
+                  </div>
+                  {(isCritical || isWarning) && (
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${
+                        isCritical
+                          ? "bg-rose-500/15 text-rose-300"
+                          : "bg-amber-500/15 text-amber-300"
+                      }`}
+                    >
+                      Low Space
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
 

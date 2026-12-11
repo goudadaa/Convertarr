@@ -101,15 +101,15 @@ func TestRepositoryLifecycle(t *testing.T) {
 		t.Fatalf("UpsertScannedJob 2: %v", err)
 	}
 
-	claimed1, _, err := repo.ClaimNextPendingJob("node-1", "hevc_nvenc")
+	claimed1, _, err := repo.ClaimNextPendingJob("node-1", "hevc_nvenc", 0, 0, nil)
 	if err != nil || claimed1.ID != j1.ID {
 		t.Fatalf("expected FIFO claim of job %d, got %+v err=%v", j1.ID, claimed1, err)
 	}
-	claimed2, _, err := repo.ClaimNextPendingJob("node-1", "hevc_nvenc")
+	claimed2, _, err := repo.ClaimNextPendingJob("node-1", "hevc_nvenc", 0, 0, nil)
 	if err != nil || claimed2.ID != j2.ID {
 		t.Fatalf("expected FIFO claim of job %d, got %+v err=%v", j2.ID, claimed2, err)
 	}
-	if _, _, err := repo.ClaimNextPendingJob("node-1", "hevc_nvenc"); !errors.Is(err, ErrNoPendingJob) {
+	if _, _, err := repo.ClaimNextPendingJob("node-1", "hevc_nvenc", 0, 0, nil); !errors.Is(err, ErrNoPendingJob) {
 		t.Fatalf("expected ErrNoPendingJob, got %v", err)
 	}
 
@@ -145,5 +145,51 @@ func TestRepositoryLifecycle(t *testing.T) {
 	j2After, err := repo.GetJob(j2.ID)
 	if err != nil || j2After.Status != protocol.JobStatusPending || j2After.RetryCount != 1 {
 		t.Fatalf("expected job 2 requeued with retry_count=1, got %+v err=%v", j2After, err)
+	}
+}
+
+func TestLowSpaceClaimGuardrail(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := NewRepository(db)
+	lib := &protocol.Library{Name: "4K", SourcePath: "/media/movies", OutputMode: protocol.OutputModeOverwrite, Enabled: true}
+	if err := repo.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+
+	const giB = int64(1 << 30)
+	bigJob, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID:       lib.ID,
+		RelativePath:    "big_20gb.mkv",
+		SourceSizeBytes: 20 * giB,
+		Status:          protocol.JobStatusPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	smallJob, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID:       lib.ID,
+		RelativePath:    "small_2gb.mkv",
+		SourceSizeBytes: 2 * giB,
+		Status:          protocol.JobStatusPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Small node (10 GB free / 32 GB total) cannot fit 20 GB (needs 46 GB) -> claims 2 GB (needs 6.4 GB)
+	claimedSmall, _, err := repo.ClaimNextPendingJob("small-node", "hevc_qsv", 10*giB, 32*giB, nil)
+	if err != nil || claimedSmall.ID != smallJob.ID {
+		t.Fatalf("expected small node to skip bigJob and claim smallJob (%d), got %+v err=%v", smallJob.ID, claimedSmall, err)
+	}
+
+	// Big node (100 GB free / 500 GB total) claims the remaining 20 GB job
+	claimedBig, _, err := repo.ClaimNextPendingJob("big-node", "hevc_nvenc", 100*giB, 500*giB, nil)
+	if err != nil || claimedBig.ID != bigJob.ID {
+		t.Fatalf("expected big node to claim bigJob (%d), got %+v err=%v", bigJob.ID, claimedBig, err)
 	}
 }

@@ -517,7 +517,19 @@ func (s *Server) handleClaimJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job, lib, err := s.repo.ClaimNextPendingJob(nodeID, req.Encoder)
+	if req.Storage != nil {
+		s.hub.UpdateNodeStorage(nodeID, req.Storage)
+	}
+	var freeBytes, totalBytes int64
+	if req.Storage != nil {
+		freeBytes = req.Storage.FreeBytes
+		totalBytes = req.Storage.TotalBytes
+	} else if st, ok := s.hub.GetNodeStorage(nodeID); ok {
+		freeBytes = st.FreeBytes
+		totalBytes = st.TotalBytes
+	}
+
+	job, lib, err := s.repo.ClaimNextPendingJob(nodeID, req.Encoder, freeBytes, totalBytes, node.PathMappings)
 	if err != nil {
 		if errors.Is(err, database.ErrNoPendingJob) {
 			w.WriteHeader(http.StatusNoContent)

@@ -547,27 +547,82 @@ func (r *Repository) ListActiveJobs() ([]protocol.Job, error) {
 	return jobs, rows.Err()
 }
 
-// ClaimNextPendingJob atomically claims the oldest pending job in an enabled library (FIFO).
-func (r *Repository) ClaimNextPendingJob(nodeID, encoder string) (*protocol.Job, *protocol.Library, error) {
+const scratchSafetyBufferBytes int64 = 2 << 30 // 2 GiB
+
+// RequiredScratchBytes computes the minimum free scratch bytes needed for a job:
+// 2.2x source size + 2 GB buffer (or 1.2x + 2 GB when a path mapping matches the library source).
+func RequiredScratchBytes(sourceSizeBytes int64, libSourcePath string, mappings []protocol.PathMapping) int64 {
+	if sourceSizeBytes <= 0 {
+		return 0
+	}
+	mult := 2.2
+	if hasPathMappingForSource(libSourcePath, mappings) {
+		mult = 1.2
+	}
+	return int64(float64(sourceSizeBytes)*mult) + scratchSafetyBufferBytes
+}
+
+func hasPathMappingForSource(libSourcePath string, mappings []protocol.PathMapping) bool {
+	if libSourcePath == "" || len(mappings) == 0 {
+		return false
+	}
+	normSrc := strings.TrimRight(strings.ReplaceAll(libSourcePath, "\\", "/"), "/")
+	for _, m := range mappings {
+		prefix := strings.TrimRight(strings.ReplaceAll(m.ControllerPrefix, "\\", "/"), "/")
+		if prefix == "" || m.NodePrefix == "" {
+			continue
+		}
+		if strings.EqualFold(normSrc, prefix) || (len(normSrc) > len(prefix) && strings.EqualFold(normSrc[:len(prefix)], prefix) && normSrc[len(prefix)] == '/') {
+			return true
+		}
+	}
+	return false
+}
+
+// ClaimNextPendingJob atomically claims the oldest pending job in an enabled library (FIFO)
+// that fits within the node's reported scratch free space (if totalBytes > 0).
+func (r *Repository) ClaimNextPendingJob(nodeID, encoder string, freeBytes, totalBytes int64, mappings []protocol.PathMapping) (*protocol.Job, *protocol.Library, error) {
 	tx, err := r.db.Begin()
 	if err != nil {
 		return nil, nil, err
 	}
 	defer tx.Rollback()
 
-	var jobID int64
-	err = tx.QueryRow(`
-		SELECT j.id
+	rows, err := tx.Query(`
+		SELECT j.id, j.source_size_bytes, l.source_path
 		FROM jobs j
 		JOIN libraries l ON l.id = j.library_id
 		WHERE j.status = 'pending' AND l.enabled = 1
-		ORDER BY j.created_at ASC, j.id ASC
-		LIMIT 1`).Scan(&jobID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil, ErrNoPendingJob
-	}
+		ORDER BY j.created_at ASC, j.id ASC`)
 	if err != nil {
 		return nil, nil, err
+	}
+
+	var jobID int64
+	for rows.Next() {
+		var cid, srcSize int64
+		var srcPath string
+		if err := rows.Scan(&cid, &srcSize, &srcPath); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		if totalBytes > 0 {
+			req := RequiredScratchBytes(srcSize, srcPath, mappings)
+			if freeBytes < req {
+				continue
+			}
+		}
+		jobID = cid
+		break
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, err
+	}
+	rows.Close()
+
+	if jobID == 0 {
+		return nil, nil, ErrNoPendingJob
 	}
 
 	now := time.Now().UTC()

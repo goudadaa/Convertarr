@@ -38,6 +38,7 @@ type Hub struct {
 	mu           sync.RWMutex
 	nodeConns    map[string]*wsClient[protocol.NodeWSMessage]
 	nodeSlots    map[string][2]int // [activeGPU, activeCPU]
+	nodeStorage  map[string]protocol.NodeStorage
 	jobTransfers map[int64]liveTransfer
 	uiConns      map[*wsClient[protocol.UIWSMessage]]struct{}
 	lastProgress map[int64]time.Time
@@ -48,6 +49,7 @@ func NewHub(repo *database.Repository) *Hub {
 		repo:         repo,
 		nodeConns:    make(map[string]*wsClient[protocol.NodeWSMessage]),
 		nodeSlots:    make(map[string][2]int),
+		nodeStorage:  make(map[string]protocol.NodeStorage),
 		jobTransfers: make(map[int64]liveTransfer),
 		uiConns:      make(map[*wsClient[protocol.UIWSMessage]]struct{}),
 		lastProgress: make(map[int64]time.Time),
@@ -104,6 +106,9 @@ func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 			h.mu.Lock()
 			h.nodeConns[msg.NodeID] = client
 			h.nodeSlots[msg.NodeID] = [2]int{msg.ActiveGPU, msg.ActiveCPU}
+			if msg.Storage != nil {
+				h.nodeStorage[msg.NodeID] = *msg.Storage
+			}
 			h.mu.Unlock()
 
 			// Send authoritative config from Controller SQLite immediately upon registration.
@@ -135,6 +140,9 @@ func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 			}
 			h.mu.Lock()
 			h.nodeSlots[nodeID] = [2]int{msg.ActiveGPU, msg.ActiveCPU}
+			if msg.Storage != nil {
+				h.nodeStorage[nodeID] = *msg.Storage
+			}
 			h.mu.Unlock()
 
 			if node, err := h.repo.GetNode(nodeID); err == nil {
@@ -262,11 +270,32 @@ func (h *Hub) EnrichNode(node *protocol.Node) {
 	}
 	h.mu.RLock()
 	slots, ok := h.nodeSlots[node.ID]
+	st, hasSt := h.nodeStorage[node.ID]
 	h.mu.RUnlock()
 	if ok {
 		node.ActiveGPU = slots[0]
 		node.ActiveCPU = slots[1]
 	}
+	if hasSt {
+		copySt := st
+		node.Storage = &copySt
+	}
+}
+
+func (h *Hub) UpdateNodeStorage(nodeID string, st *protocol.NodeStorage) {
+	if nodeID == "" || st == nil {
+		return
+	}
+	h.mu.Lock()
+	h.nodeStorage[nodeID] = *st
+	h.mu.Unlock()
+}
+
+func (h *Hub) GetNodeStorage(nodeID string) (protocol.NodeStorage, bool) {
+	h.mu.RLock()
+	st, ok := h.nodeStorage[nodeID]
+	h.mu.RUnlock()
+	return st, ok
 }
 
 func (h *Hub) PushNodeConfig(node *protocol.Node) {
@@ -333,6 +362,10 @@ func (h *Hub) EmitNodeUpdate(node *protocol.Node) {
 }
 
 func (h *Hub) EmitNodeDeleted(nodeID string) {
+	h.mu.Lock()
+	delete(h.nodeSlots, nodeID)
+	delete(h.nodeStorage, nodeID)
+	h.mu.Unlock()
 	h.broadcastUI(protocol.UIWSMessage{
 		Type:   "node_deleted",
 		NodeID: nodeID,

@@ -145,6 +145,13 @@ type Job struct {
 	CompletedAt        *time.Time `json:"completed_at,omitempty"`
 }
 
+// NodeStorage reports free/total scratch disk space and active scratch usage.
+type NodeStorage struct {
+	FreeBytes        int64 `json:"free_bytes"`
+	TotalBytes       int64 `json:"total_bytes"`
+	ScratchUsedBytes int64 `json:"scratch_used_bytes"`
+}
+
 // Node represents a connected or historical worker node.
 type Node struct {
 	ID            string        `json:"id"`
@@ -159,13 +166,15 @@ type Node struct {
 	LastHeartbeat time.Time     `json:"last_heartbeat"`
 	ActiveGPU     int           `json:"active_gpu,omitempty"`
 	ActiveCPU     int           `json:"active_cpu,omitempty"`
+	Storage       *NodeStorage  `json:"storage,omitempty"`
 	CreatedAt     time.Time     `json:"created_at"`
 	UpdatedAt     time.Time     `json:"updated_at"`
 }
 
 // ClaimRequest is sent by a worker node requesting the next pending job.
 type ClaimRequest struct {
-	Encoder string `json:"encoder"`
+	Encoder string       `json:"encoder"`
+	Storage *NodeStorage `json:"storage,omitempty"`
 }
 
 // ClaimResponse returns the claimed job and the library encoding settings needed to process it.
@@ -206,6 +215,7 @@ type NodeWSMessage struct {
 	PauseReason     string            `json:"pause_reason,omitempty"`
 	ActiveGPU       int               `json:"active_gpu,omitempty"`
 	ActiveCPU       int               `json:"active_cpu,omitempty"`
+	Storage         *NodeStorage      `json:"storage,omitempty"`
 	JobID           int64             `json:"job_id,omitempty"`
 	JobStatus       JobStatus         `json:"job_status,omitempty"`
 	ProgressPercent     float64           `json:"progress_percent,omitempty"`

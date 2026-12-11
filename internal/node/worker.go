@@ -310,6 +310,7 @@ func (w *Worker) onCourtesyPause(reason string) {
 		PauseReason: effReason,
 		ActiveGPU:   activeGPU,
 		ActiveCPU:   activeCPU,
+		Storage:     MeasureScratchStorage(w.cfg.ScratchDir),
 	})
 	w.emitState()
 }
@@ -334,6 +335,7 @@ func (w *Worker) onCourtesyResume() {
 			PauseReason: effReason,
 			ActiveGPU:   activeGPU,
 			ActiveCPU:   activeCPU,
+			Storage:     MeasureScratchStorage(w.cfg.ScratchDir),
 		})
 		w.emitState()
 		return
@@ -346,6 +348,7 @@ func (w *Worker) onCourtesyResume() {
 		Status:    protocol.NodeStatusOnline,
 		ActiveGPU: activeGPU,
 		ActiveCPU: activeCPU,
+		Storage:   MeasureScratchStorage(w.cfg.ScratchDir),
 	})
 	w.emitState()
 	w.triggerClaim()
@@ -436,6 +439,7 @@ func (w *Worker) connectAndServeWS(ctx context.Context) error {
 		Capabilities: &w.detectedCaps,
 		ActiveGPU:    activeGPU,
 		ActiveCPU:    activeCPU,
+		Storage:      MeasureScratchStorage(w.cfg.ScratchDir),
 	})
 	if paused {
 		w.sendWS(protocol.NodeWSMessage{
@@ -445,6 +449,7 @@ func (w *Worker) connectAndServeWS(ctx context.Context) error {
 			PauseReason: pauseReason,
 			ActiveGPU:   activeGPU,
 			ActiveCPU:   activeCPU,
+			Storage:     MeasureScratchStorage(w.cfg.ScratchDir),
 		})
 	}
 
@@ -535,6 +540,7 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 				PauseReason: reason,
 				ActiveGPU:   activeGPU,
 				ActiveCPU:   activeCPU,
+				Storage:     MeasureScratchStorage(w.cfg.ScratchDir),
 			})
 		}
 	}
@@ -626,7 +632,10 @@ func (w *Worker) claimJob(ctx context.Context, encoder string) (*protocol.ClaimR
 	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	body, _ := json.Marshal(protocol.ClaimRequest{Encoder: encoder})
+	body, _ := json.Marshal(protocol.ClaimRequest{
+		Encoder: encoder,
+		Storage: MeasureScratchStorage(w.cfg.ScratchDir),
+	})
 	u := fmt.Sprintf("%s/api/nodes/%s/claim", strings.TrimRight(w.cfg.ControllerURL, "/"), url.PathEscape(w.nodeID))
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, bytes.NewReader(body))
 	if err != nil {
