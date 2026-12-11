@@ -6,6 +6,7 @@ import {
   FolderGit2,
   HardDrive,
   PauseCircle,
+  PlayCircle,
   Plus,
   Save,
   Server,
@@ -15,6 +16,7 @@ import {
 import { api, formatBytes, formatRelativeTime } from "../api";
 import type {
   Capabilities,
+  ClusterPauseState,
   CourtesyRules,
   Node,
   PathMapping,
@@ -24,6 +26,7 @@ import type {
 interface NodesViewProps {
   nodes: Node[];
   updateStatus: UpdateStatus | null;
+  clusterPause: ClusterPauseState;
   onRefresh: () => void;
   onUpdateStatusChange: (s: UpdateStatus) => void;
 }
@@ -33,6 +36,7 @@ const PROCESS_PRESETS = ["valorant", "steam", "cyberpunk", "diablo", "obs64", "b
 export function NodesView({
   nodes,
   updateStatus,
+  clusterPause,
   onRefresh,
   onUpdateStatusChange,
 }: NodesViewProps) {
@@ -93,6 +97,7 @@ export function NodesView({
             <NodeCard
               key={node.id}
               node={node}
+              clusterPause={clusterPause}
               expanded={expandedId === node.id}
               onToggle={() => setExpandedId(expandedId === node.id ? null : node.id)}
               onSaved={onRefresh}
@@ -106,11 +111,13 @@ export function NodesView({
 
 function NodeCard({
   node,
+  clusterPause,
   expanded,
   onToggle,
   onSaved,
 }: {
   node: Node;
+  clusterPause: ClusterPauseState;
   expanded: boolean;
   onToggle: () => void;
   onSaved: () => void;
@@ -120,6 +127,7 @@ function NodeCard({
   const [mappings, setMappings] = useState<PathMapping[]>(node.path_mappings || []);
   const [procInput, setProcInput] = useState("");
   const [saving, setSaving] = useState(false);
+  const [pausing, setPausing] = useState(false);
   const [msg, setMsg] = useState("");
 
   const syncFromProps = () => {
@@ -180,10 +188,17 @@ function NodeCard({
       );
     }
     if (node.status === "paused_courtesy") {
+      const label = clusterPause.paused
+        ? "Paused - Cluster"
+        : node.manual_paused
+        ? "Paused - Manual"
+        : node.pause_reason?.toLowerCase().includes("system tray")
+        ? "Paused - Tray"
+        : "Paused - Courtesy";
       return (
         <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/15 px-3 py-1 text-xs font-medium text-amber-300">
           <PauseCircle className="h-3.5 w-3.5" />
-          Paused - Courtesy
+          {label}
         </span>
       );
     }
@@ -317,6 +332,43 @@ function NodeCard({
             )
           )}
           {statusBadge()}
+          {node.status !== "offline" && (
+            <button
+              type="button"
+              disabled={pausing || (clusterPause.paused && !node.manual_paused)}
+              title={
+                clusterPause.paused && !node.manual_paused
+                  ? "Cluster is globally paused"
+                  : node.manual_paused
+                  ? "Resume this worker node"
+                  : "Pause this worker node"
+              }
+              onClick={async () => {
+                setPausing(true);
+                try {
+                  await api.setNodePause(node.id, !node.manual_paused);
+                  onSaved();
+                } finally {
+                  setPausing(false);
+                }
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
+                node.manual_paused
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25"
+                  : "border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-800"
+              }`}
+            >
+              {node.manual_paused ? (
+                <>
+                  <PlayCircle className="h-3.5 w-3.5 text-amber-300" /> Resume
+                </>
+              ) : (
+                <>
+                  <PauseCircle className="h-3.5 w-3.5 text-amber-400" /> Pause
+                </>
+              )}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {

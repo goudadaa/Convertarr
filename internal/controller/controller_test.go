@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"convertarr/internal/database"
 	"convertarr/internal/discovery"
@@ -448,6 +449,158 @@ func TestEffectiveBaseURL(t *testing.T) {
 	want := "http://" + detected + ":9090"
 	if got != want {
 		t.Fatalf("expected %q when re-detecting with port 9090, got %q", want, got)
+	}
+}
+
+func TestClusterAndNodePauseLifecycle(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := database.NewRepository(db)
+	hub := NewHub(repo)
+	sc := scanner.NewScanner(repo, hub)
+	srv := NewServer(repo, hub, sc, "pause-secret", "")
+	defer srv.pauseMgr.Stop()
+
+	srcDir := t.TempDir()
+	lib := &protocol.Library{
+		Name:              "Movies",
+		SourcePath:        srcDir,
+		OutputMode:        protocol.OutputModeOverwrite,
+		QualityTier:       protocol.QualityBalanced,
+		MinSavingsPercent: 10.0,
+		KeepLanguages:     []string{"eng"},
+		Enabled:           true,
+	}
+	if err := repo.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"movie1.mkv", "movie2.mkv"} {
+		if err := os.WriteFile(filepath.Join(srcDir, rel), make([]byte, 2048), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := repo.UpsertScannedJob(&protocol.Job{
+			LibraryID:       lib.ID,
+			RelativePath:    rel,
+			SourceSizeBytes: 2048,
+			SourceCodec:     "h264",
+			StreamMap:       protocol.StreamMap{VideoIndex: 0},
+			Status:          protocol.JobStatusPending,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, nid := range []string{"n1", "n2"} {
+		if _, err := repo.UpsertNodeRegistration(nid, "Node-"+nid, "linux", "amd64", protocol.Capabilities{CPU: true, MaxConcurrentCPU: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	claimFor := func(nodeID string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/nodes/%s/claim", ts.URL, nodeID), strings.NewReader(`{"encoder":"libx265"}`))
+		req.Header.Set("Authorization", "Bearer pause-secret")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Enable timed cluster pause via HTTP API
+	putReq, _ := http.NewRequest(http.MethodPut, ts.URL+"/api/cluster/pause", strings.NewReader(`{"paused":true,"duration_minutes":60}`))
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := http.DefaultClient.Do(putReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cp protocol.ClusterPauseState
+	_ = json.NewDecoder(putResp.Body).Decode(&cp)
+	putResp.Body.Close()
+	if putResp.StatusCode != http.StatusOK || !cp.Paused || cp.ResumeAt == nil {
+		t.Fatalf("unexpected PUT /api/cluster/pause response (HTTP %d): %+v", putResp.StatusCode, cp)
+	}
+
+	// 2. Verify SQLite persistence across a fresh PauseManager
+	reloaded := NewPauseManager(repo, nil)
+	defer reloaded.Stop()
+	reloadedState := reloaded.ClusterState()
+	if !reloadedState.Paused || reloadedState.ResumeAt == nil {
+		t.Fatalf("expected persisted paused state after reload, got %+v", reloadedState)
+	}
+
+	// 3. Global pause blocks claim requests (204 No Content)
+	if code := claimFor("n1"); code != http.StatusNoContent {
+		t.Fatalf("expected 204 during global pause, got %d", code)
+	}
+
+	// 4. Short auto-resume timer clears global pause automatically
+	if _, err := srv.pauseMgr.SetClusterPause(true, 40*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		r, err := http.Get(ts.URL + "/api/cluster/pause")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var st protocol.ClusterPauseState
+		_ = json.NewDecoder(r.Body).Decode(&st)
+		r.Body.Close()
+		if !st.Paused {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srv.pauseMgr.ClusterState().Paused {
+		t.Fatal("expected cluster pause to auto-resume after short timer")
+	}
+
+	// 5. Per-node pause blocks only n1 while allowing n2 to claim
+	pReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/nodes/n1/pause", strings.NewReader(`{"paused":true}`))
+	pReq.Header.Set("Content-Type", "application/json")
+	pResp, err := http.DefaultClient.Do(pReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pausedNode protocol.Node
+	_ = json.NewDecoder(pResp.Body).Decode(&pausedNode)
+	pResp.Body.Close()
+	if pResp.StatusCode != http.StatusOK || !pausedNode.ManualPaused {
+		t.Fatalf("expected 200 with manual_paused=true, got %d %+v", pResp.StatusCode, pausedNode)
+	}
+
+	if code := claimFor("n1"); code != http.StatusNoContent {
+		t.Fatalf("expected 204 for paused node n1, got %d", code)
+	}
+	if code := claimFor("n2"); code != http.StatusOK {
+		t.Fatalf("expected 200 for unpaused node n2, got %d", code)
+	}
+
+	// 6. Resuming n1 allows it to claim the remaining job
+	uReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/nodes/n1/pause", strings.NewReader(`{"paused":false}`))
+	uReq.Header.Set("Content-Type", "application/json")
+	uResp, err := http.DefaultClient.Do(uReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resumedNode protocol.Node
+	_ = json.NewDecoder(uResp.Body).Decode(&resumedNode)
+	uResp.Body.Close()
+	if uResp.StatusCode != http.StatusOK || resumedNode.ManualPaused {
+		t.Fatalf("expected 200 with manual_paused=false, got %d %+v", uResp.StatusCode, resumedNode)
+	}
+	if code := claimFor("n1"); code != http.StatusOK {
+		t.Fatalf("expected 200 after resuming n1, got %d", code)
 	}
 }
 

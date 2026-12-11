@@ -1,6 +1,7 @@
 import type {
   BrowseFSResponse,
   Capabilities,
+  ClusterPauseState,
   ClusterSettings,
   CourtesyRules,
   DashboardStats,
@@ -93,6 +94,18 @@ export const api = {
   triggerNodeUpdate: (id: string) =>
     request<{ updating: boolean }>(`/api/nodes/${encodeURIComponent(id)}/update`, {
       method: "POST",
+    }),
+  setNodePause: (id: string, paused: boolean) =>
+    request<Node>(`/api/nodes/${encodeURIComponent(id)}/pause`, {
+      method: "POST",
+      body: JSON.stringify({ paused }),
+    }),
+
+  getClusterPause: () => request<ClusterPauseState>("/api/cluster/pause"),
+  setClusterPause: (paused: boolean, durationMinutes = 0) =>
+    request<ClusterPauseState>("/api/cluster/pause", {
+      method: "PUT",
+      body: JSON.stringify({ paused, duration_minutes: durationMinutes }),
     }),
 
   getUpdates: () => request<UpdateStatus>("/api/updates"),

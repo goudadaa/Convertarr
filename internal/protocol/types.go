@@ -163,6 +163,7 @@ type Node struct {
 	PathMappings    []PathMapping `json:"path_mappings"`
 	Status          NodeStatus    `json:"status"`
 	PauseReason     string        `json:"pause_reason"`
+	ManualPaused    bool          `json:"manual_paused,omitempty"`
 	LastHeartbeat   time.Time     `json:"last_heartbeat"`
 	ActiveGPU       int           `json:"active_gpu,omitempty"`
 	ActiveCPU       int           `json:"active_cpu,omitempty"`
@@ -206,6 +207,15 @@ type NodeConfigUpdate struct {
 	Capabilities  Capabilities  `json:"capabilities"`
 	CourtesyRules CourtesyRules `json:"courtesy_rules"`
 	PathMappings  []PathMapping `json:"path_mappings"`
+	Paused        bool          `json:"paused"`
+	PauseReason   string        `json:"pause_reason,omitempty"`
+}
+
+// ClusterPauseState represents cluster-wide encoding pause state and optional auto-resume time.
+type ClusterPauseState struct {
+	Paused   bool       `json:"paused"`
+	PausedAt *time.Time `json:"paused_at,omitempty"`
+	ResumeAt *time.Time `json:"resume_at,omitempty"`
 }
 
 // NodeWSMessage is the envelope exchanged on /ws/node.
@@ -318,17 +328,18 @@ type PendingPair struct {
 
 // UIWSMessage is broadcast to connected browser clients on /ws/ui.
 type UIWSMessage struct {
-	Type         string           `json:"type"` // snapshot, job_update, node_update, stats_update, scan_status, pair_request, pair_resolved, update_status
-	Job          *Job             `json:"job,omitempty"`
-	JobID        int64            `json:"job_id,omitempty"`
-	Node         *Node            `json:"node,omitempty"`
-	NodeID       string           `json:"node_id,omitempty"`
-	Stats        *DashboardStats  `json:"stats,omitempty"`
-	ScanStatus   *ScanStatusEvent `json:"scan_status,omitempty"`
-	ActiveJobs   []Job            `json:"active_jobs,omitempty"`
-	Nodes        []Node           `json:"nodes,omitempty"`
-	PendingPairs []PendingPair    `json:"pending_pairs,omitempty"`
-	Pair         *PendingPair     `json:"pair,omitempty"`
-	PairID       string           `json:"pair_id,omitempty"`
-	UpdateStatus *UpdateStatus    `json:"update_status,omitempty"`
+	Type         string             `json:"type"` // snapshot, job_update, node_update, stats_update, scan_status, pair_request, pair_resolved, update_status, cluster_pause
+	Job          *Job               `json:"job,omitempty"`
+	JobID        int64              `json:"job_id,omitempty"`
+	Node         *Node              `json:"node,omitempty"`
+	NodeID       string             `json:"node_id,omitempty"`
+	Stats        *DashboardStats    `json:"stats,omitempty"`
+	ScanStatus   *ScanStatusEvent   `json:"scan_status,omitempty"`
+	ActiveJobs   []Job              `json:"active_jobs,omitempty"`
+	Nodes        []Node             `json:"nodes,omitempty"`
+	PendingPairs []PendingPair      `json:"pending_pairs,omitempty"`
+	Pair         *PendingPair       `json:"pair,omitempty"`
+	PairID       string             `json:"pair_id,omitempty"`
+	UpdateStatus *UpdateStatus      `json:"update_status,omitempty"`
+	ClusterPause *ClusterPauseState `json:"cluster_pause,omitempty"`
 }

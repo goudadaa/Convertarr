@@ -26,6 +26,7 @@ type Server struct {
 	auth          *AuthManager
 	pairing       *PairingManager
 	updater       *UpdateManager
+	pauseMgr      *PauseManager
 	apiKey        string
 	lanURL        string
 	discoveryPort int
@@ -36,13 +37,16 @@ type Server struct {
 func NewServer(repo *database.Repository, hub *Hub, sc *scanner.Scanner, apiKey, uiPassword string) *Server {
 	pm := NewPairingManager()
 	hub.SetPairingManager(pm)
+	pauseMgr := NewPauseManager(repo, hub)
+	hub.SetPauseManager(pauseMgr)
 	s := &Server{
-		repo:    repo,
-		hub:     hub,
-		scanner: sc,
-		auth:    NewAuthManager(apiKey, uiPassword),
-		pairing: pm,
-		apiKey:  apiKey,
+		repo:     repo,
+		hub:      hub,
+		scanner:  sc,
+		auth:     NewAuthManager(apiKey, uiPassword),
+		pairing:  pm,
+		pauseMgr: pauseMgr,
+		apiKey:   apiKey,
 	}
 	s.handler = s.routes()
 	return s
@@ -125,7 +129,11 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/nodes", s.auth.RequireUIAuth(s.handleListNodes))
 	mux.HandleFunc("PUT /api/nodes/{id}", s.auth.RequireUIAuth(s.handleUpdateNode))
 	mux.HandleFunc("DELETE /api/nodes/{id}", s.auth.RequireUIAuth(s.handleDeleteNode))
+	mux.HandleFunc("POST /api/nodes/{id}/pause", s.auth.RequireUIAuth(s.handleSetNodePause))
 	mux.HandleFunc("POST /api/nodes/{id}/update", s.auth.RequireUIAuth(s.handleUpdateSingleNode))
+
+	mux.HandleFunc("GET /api/cluster/pause", s.auth.RequireUIAuth(s.handleGetClusterPause))
+	mux.HandleFunc("PUT /api/cluster/pause", s.auth.RequireUIAuth(s.handleSetClusterPause))
 
 	mux.HandleFunc("GET /api/updates", s.auth.RequireUIAuth(s.handleGetUpdates))
 	mux.HandleFunc("POST /api/updates/check", s.auth.RequireUIAuth(s.handleCheckUpdates))
@@ -394,9 +402,74 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if s.pauseMgr != nil {
+		s.pauseMgr.ClearNodePause(id)
+	}
 	s.hub.EmitNodeDeleted(id)
 	s.hub.EmitStatsUpdate()
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleGetClusterPause(w http.ResponseWriter, r *http.Request) {
+	if s.pauseMgr == nil {
+		writeJSON(w, http.StatusOK, protocol.ClusterPauseState{})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.pauseMgr.ClusterState())
+}
+
+func (s *Server) handleSetClusterPause(w http.ResponseWriter, r *http.Request) {
+	if s.pauseMgr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "pause manager not initialized")
+		return
+	}
+	var req struct {
+		Paused          bool `json:"paused"`
+		DurationMinutes int  `json:"duration_minutes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if req.DurationMinutes < 0 {
+		writeJSONError(w, http.StatusBadRequest, "duration_minutes must not be negative")
+		return
+	}
+	var duration time.Duration
+	if req.Paused && req.DurationMinutes > 0 {
+		duration = time.Duration(req.DurationMinutes) * time.Minute
+	}
+	state, err := s.pauseMgr.SetClusterPause(req.Paused, duration)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, state)
+}
+
+func (s *Server) handleSetNodePause(w http.ResponseWriter, r *http.Request) {
+	if s.pauseMgr == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "pause manager not initialized")
+		return
+	}
+	id := r.PathValue("id")
+	var req struct {
+		Paused bool `json:"paused"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	node, err := s.pauseMgr.SetNodePause(id, req.Paused)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, node)
 }
 
 func (s *Server) handleGetUpdates(w http.ResponseWriter, r *http.Request) {
@@ -595,6 +668,10 @@ func (s *Server) handleClaimJob(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if s.pauseMgr != nil && s.pauseMgr.IsNodePaused(nodeID) {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if node.Status == protocol.NodeStatusPausedCourtesy {

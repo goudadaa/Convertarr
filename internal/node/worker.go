@@ -65,10 +65,12 @@ type Worker struct {
 	caps           protocol.Capabilities
 	rules          protocol.CourtesyRules
 	pathMappings   []protocol.PathMapping
-	courtesyPaused bool
-	manualPaused   bool
-	updating       bool
-	courtesyReason string
+	courtesyPaused    bool
+	manualPaused      bool
+	remotePaused      bool
+	updating          bool
+	courtesyReason    string
+	remotePauseReason string
 	connected      bool
 	activeGPU      int
 	activeCPU      int
@@ -144,15 +146,19 @@ func (w *Worker) IsManualPaused() bool {
 	return w.manualPaused
 }
 
+func (w *Worker) isPausedLocked() bool {
+	return w.courtesyPaused || w.manualPaused || w.remotePaused
+}
+
 func (w *Worker) SetManualPause(paused bool) {
 	w.mu.Lock()
 	if w.manualPaused == paused {
 		w.mu.Unlock()
 		return
 	}
-	wasPaused := w.courtesyPaused || w.manualPaused
+	wasPaused := w.isPausedLocked()
 	w.manualPaused = paused
-	nowPaused := w.courtesyPaused || w.manualPaused
+	nowPaused := w.isPausedLocked()
 	reason := w.effectivePauseReasonLocked()
 	if !wasPaused && nowPaused {
 		w.suspendActiveProcsLocked()
@@ -187,6 +193,12 @@ func (w *Worker) SetManualPause(paused bool) {
 }
 
 func (w *Worker) effectivePauseReasonLocked() string {
+	if w.remotePaused {
+		if w.remotePauseReason != "" {
+			return w.remotePauseReason
+		}
+		return "Cluster paused"
+	}
 	if w.courtesyPaused && w.courtesyReason != "" {
 		return w.courtesyReason
 	}
@@ -229,7 +241,7 @@ func (w *Worker) emitState() {
 	}
 	snap := StateSnapshot{
 		Connected:    w.connected,
-		Paused:       w.courtesyPaused || w.manualPaused,
+		Paused:       w.isPausedLocked(),
 		ManualPaused: w.manualPaused,
 		Updating:     w.updating,
 		PauseReason:  w.effectivePauseReasonLocked(),
@@ -309,7 +321,7 @@ func (w *Worker) shutdownActiveJobs() {
 
 func (w *Worker) onCourtesyPause(reason string) {
 	w.mu.Lock()
-	wasPaused := w.courtesyPaused || w.manualPaused
+	wasPaused := w.isPausedLocked()
 	w.courtesyPaused = true
 	w.courtesyReason = reason
 	if !wasPaused {
@@ -336,7 +348,7 @@ func (w *Worker) onCourtesyResume() {
 	w.mu.Lock()
 	w.courtesyPaused = false
 	w.courtesyReason = ""
-	stillPaused := w.manualPaused
+	stillPaused := w.isPausedLocked()
 	effReason := w.effectivePauseReasonLocked()
 	if !stillPaused {
 		w.resumeActiveProcsLocked()
@@ -415,7 +427,7 @@ func (w *Worker) connectAndServeWS(ctx context.Context) error {
 	w.mu.Lock()
 	w.connected = true
 	activeGPU, activeCPU := w.activeGPU, w.activeCPU
-	paused := w.courtesyPaused || w.manualPaused
+	paused := w.isPausedLocked()
 	pauseReason := w.effectivePauseReasonLocked()
 	w.mu.Unlock()
 	w.emitState()
@@ -502,15 +514,56 @@ func (w *Worker) handleIncomingWS(msg protocol.NodeWSMessage) {
 			return
 		}
 		w.mu.Lock()
+		wasPaused := w.isPausedLocked()
+		prevReason := w.effectivePauseReasonLocked()
 		w.caps.MaxConcurrentGPU = msg.Config.Capabilities.MaxConcurrentGPU
 		w.caps.MaxConcurrentCPU = msg.Config.Capabilities.MaxConcurrentCPU
 		w.rules = msg.Config.CourtesyRules
 		w.pathMappings = msg.Config.PathMappings
+		w.remotePaused = msg.Config.Paused
+		w.remotePauseReason = msg.Config.PauseReason
+		nowPaused := w.isPausedLocked()
+		reason := w.effectivePauseReasonLocked()
+		if !wasPaused && nowPaused {
+			w.suspendActiveProcsLocked()
+		} else if wasPaused && !nowPaused {
+			w.resumeActiveProcsLocked()
+		}
+		activeGPU, activeCPU := w.activeGPU, w.activeCPU
 		w.mu.Unlock()
 
-		_ = saveCachedConfig(w.cfg.ScratchDir, *msg.Config)
+		cachedCfg := *msg.Config
+		cachedCfg.Paused = false
+		cachedCfg.PauseReason = ""
+		_ = saveCachedConfig(w.cfg.ScratchDir, cachedCfg)
 		w.monitor.UpdateRules(msg.Config.CourtesyRules)
-		w.triggerClaim()
+
+		if (!wasPaused && nowPaused) || (nowPaused && reason != prevReason) {
+			log.Printf("[node %s] paused by controller: %s", w.cfg.Name, reason)
+			w.sendWS(protocol.NodeWSMessage{
+				Type:        "status",
+				NodeID:      w.nodeID,
+				Status:      protocol.NodeStatusPausedCourtesy,
+				PauseReason: reason,
+				ActiveGPU:   activeGPU,
+				ActiveCPU:   activeCPU,
+				Storage:     MeasureScratchStorage(w.cfg.ScratchDir),
+			})
+		} else if wasPaused && !nowPaused {
+			log.Printf("[node %s] resumed by controller", w.cfg.Name)
+			w.sendWS(protocol.NodeWSMessage{
+				Type:      "status",
+				NodeID:    w.nodeID,
+				Status:    protocol.NodeStatusOnline,
+				ActiveGPU: activeGPU,
+				ActiveCPU: activeCPU,
+				Storage:   MeasureScratchStorage(w.cfg.ScratchDir),
+			})
+		}
+		if !nowPaused {
+			w.triggerClaim()
+		}
+		w.emitState()
 
 	case "job_cancel":
 		if msg.JobID <= 0 {
@@ -614,7 +667,7 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 		case <-ticker.C:
 			w.mu.RLock()
 			connected := w.connected
-			paused := w.courtesyPaused || w.manualPaused
+			paused := w.isPausedLocked()
 			reason := w.effectivePauseReasonLocked()
 			activeGPU := w.activeGPU
 			activeCPU := w.activeCPU
@@ -690,7 +743,7 @@ func (w *Worker) reserveSlot() (encoder string, isGPU bool, ok bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if !w.connected || w.courtesyPaused || w.manualPaused || w.updating {
+	if !w.connected || w.isPausedLocked() || w.updating {
 		return "", false, false
 	}
 
@@ -887,7 +940,7 @@ func (w *Worker) runFFmpeg(ctx context.Context, jobID int64, encoder string, dur
 	w.mu.Lock()
 	if entry, ok := w.activeJobs[jobID]; ok {
 		entry.pid = pid
-		if w.courtesyPaused || w.manualPaused {
+		if w.isPausedLocked() {
 			if err := courtesy.SuspendProcess(pid); err == nil {
 				entry.suspended = true
 			}

@@ -122,6 +122,7 @@ export interface Node {
   path_mappings: PathMapping[];
   status: NodeStatus;
   pause_reason: string;
+  manual_paused?: boolean;
   last_heartbeat: string;
   active_gpu?: number;
   active_cpu?: number;
@@ -148,6 +149,12 @@ export interface UpdateStatus {
   check_error?: string;
   controller_updating: boolean;
   hosted_node_hashes?: Record<string, string>;
+}
+
+export interface ClusterPauseState {
+  paused: boolean;
+  paused_at?: string;
+  resume_at?: string;
 }
 
 export interface DashboardStats {
@@ -223,7 +230,8 @@ export interface UIWSMessage {
     | "scan_status"
     | "pair_request"
     | "pair_resolved"
-    | "update_status";
+    | "update_status"
+    | "cluster_pause";
   job?: Job;
   job_id?: number;
   node?: Node;
@@ -236,4 +244,5 @@ export interface UIWSMessage {
   pair?: PendingPair;
   pair_id?: string;
   update_status?: UpdateStatus;
+  cluster_pause?: ClusterPauseState;
 }

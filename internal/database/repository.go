@@ -322,6 +322,24 @@ func (r *Repository) UpdateNodeHeartbeat(id string, status protocol.NodeStatus, 
 	return nil
 }
 
+// TouchNodeHeartbeat refreshes last_heartbeat without clobbering status/pause_reason.
+func (r *Repository) TouchNodeHeartbeat(id string) error {
+	now := time.Now().UTC()
+	res, err := r.db.Exec(`
+		UPDATE nodes SET last_heartbeat = ?, updated_at = ?
+		WHERE id = ?`,
+		now, now, id,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (r *Repository) DeleteNode(id string) error {
 	res, err := r.db.Exec(`DELETE FROM nodes WHERE id = ?`, id)
 	if err != nil {

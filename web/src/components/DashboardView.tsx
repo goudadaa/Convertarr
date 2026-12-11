@@ -111,7 +111,7 @@ export function DashboardView({
             <span className="text-xs text-slate-400">connected</span>
           </div>
           <p className="mt-1.5 text-xs text-slate-400 tabular-nums">
-            {stats.online_nodes} online · {stats.paused_nodes} courtesy paused ·{" "}
+            {stats.online_nodes} online · {stats.paused_nodes} paused ·{" "}
             {stats.offline_nodes} offline
           </p>
         </div>

@@ -7,6 +7,8 @@ import {
   LayoutDashboard,
   ListChecks,
   LogOut,
+  PauseCircle,
+  PlayCircle,
   Plus,
   Radio,
   RefreshCw,
@@ -23,6 +25,7 @@ import { LibrariesView } from "./components/LibrariesView";
 import { LoginScreen } from "./components/LoginScreen";
 import { NodesView } from "./components/NodesView";
 import type {
+  ClusterPauseState,
   ClusterSettings,
   DashboardStats,
   Job,
@@ -78,6 +81,9 @@ export function App() {
   const [wsRevision, setWsRevision] = useState(0);
   const [lastJobUpdate, setLastJobUpdate] = useState<Job | null>(null);
   const [settings, setSettings] = useState<ClusterSettings | null>(null);
+  const [clusterPause, setClusterPause] = useState<ClusterPauseState>({ paused: false });
+  const [pauseBusy, setPauseBusy] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [updateError, setUpdateError] = useState("");
@@ -103,13 +109,14 @@ export function App() {
 
   const loadInitialData = useCallback(async () => {
     try {
-      const [s, n, l, cfg, pairs, upd] = await Promise.all([
+      const [s, n, l, cfg, pairs, upd, cp] = await Promise.all([
         api.getStats(),
         api.listNodes(),
         api.listLibraries(),
         api.getSettings(),
         api.listPendingPairs(),
         api.getUpdates(),
+        api.getClusterPause(),
       ]);
       setStats(s);
       setNodes(n);
@@ -117,10 +124,44 @@ export function App() {
       setSettings(cfg);
       setPendingPairs(pairs);
       setUpdateStatus(upd);
+      setClusterPause(cp);
     } catch {
       // handled by auth/WS
     }
   }, []);
+
+  useEffect(() => {
+    if (!clusterPause.paused || !clusterPause.resume_at) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [clusterPause.paused, clusterPause.resume_at]);
+
+  const handleSetClusterPause = async (paused: boolean, durationMinutes = 0) => {
+    setPauseBusy(true);
+    try {
+      const next = await api.setClusterPause(paused, durationMinutes);
+      setClusterPause(next);
+    } finally {
+      setPauseBusy(false);
+    }
+  };
+
+  const formatRemaining = (resumeAt?: string) => {
+    if (!resumeAt) return "";
+    const diffSec = Math.max(0, Math.floor((new Date(resumeAt).getTime() - nowMs) / 1000));
+    if (diffSec >= 3600) {
+      const h = Math.floor(diffSec / 3600);
+      const m = Math.floor((diffSec % 3600) / 60);
+      return `${h}h ${m}m`;
+    }
+    if (diffSec >= 60) {
+      const m = Math.floor(diffSec / 60);
+      const s = diffSec % 60;
+      return `${m}m ${String(s).padStart(2, "0")}s`;
+    }
+    return `${diffSec}s`;
+  };
 
   useEffect(() => {
     if (!authState.checked || !authState.authenticated) return;
@@ -162,6 +203,7 @@ export function App() {
                 );
               }
               if (msg.pending_pairs) setPendingPairs(msg.pending_pairs);
+              if (msg.cluster_pause) setClusterPause(msg.cluster_pause);
               break;
             case "pair_request":
               if (msg.pair) {
@@ -238,6 +280,11 @@ export function App() {
             case "update_status":
               if (msg.update_status) {
                 setUpdateStatus(msg.update_status);
+              }
+              break;
+            case "cluster_pause":
+              if (msg.cluster_pause) {
+                setClusterPause(msg.cluster_pause);
               }
               break;
           }
@@ -339,7 +386,58 @@ export function App() {
           </nav>
         </div>
 
-        <div className="mt-4 flex flex-row gap-2 md:mt-0 md:flex-col">
+        <div className="mt-4 flex flex-col gap-2 md:mt-0">
+          {clusterPause.paused ? (
+            <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-2.5 text-xs text-amber-200">
+              <div className="flex items-center justify-between gap-2 font-semibold">
+                <span className="inline-flex items-center gap-1.5">
+                  <PauseCircle className="h-3.5 w-3.5 text-amber-400" />
+                  Cluster Paused
+                </span>
+                <span className="tabular-nums text-[11px] font-medium text-amber-300">
+                  {clusterPause.resume_at ? formatRemaining(clusterPause.resume_at) : "Indefinite"}
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={pauseBusy}
+                onClick={() => handleSetClusterPause(false)}
+                className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-2.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:opacity-50"
+              >
+                <PlayCircle className="h-3.5 w-3.5" /> Resume Cluster
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <button
+                type="button"
+                disabled={pauseBusy}
+                onClick={() => handleSetClusterPause(true, 0)}
+                className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs font-medium text-amber-200 transition hover:bg-amber-500/20 disabled:opacity-50"
+              >
+                <PauseCircle className="h-3.5 w-3.5 text-amber-400" /> Pause Cluster
+              </button>
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  { label: "1h", mins: 60 },
+                  { label: "4h", mins: 240 },
+                  { label: "8h", mins: 480 },
+                ].map((opt) => (
+                  <button
+                    key={opt.mins}
+                    type="button"
+                    disabled={pauseBusy}
+                    onClick={() => handleSetClusterPause(true, opt.mins)}
+                    title={`Pause all cluster work for ${opt.label}`}
+                    className="rounded-lg border border-slate-800 bg-slate-950/70 px-2 py-1 text-[11px] font-medium text-slate-400 transition hover:border-amber-500/40 hover:text-amber-200 disabled:opacity-50"
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          <div className="flex flex-row gap-2 md:flex-col">
           <button
             type="button"
             onClick={() => api.scanAll()}
@@ -356,6 +454,7 @@ export function App() {
           >
             <Plus className="h-3.5 w-3.5" /> Add Worker Node
           </button>
+          </div>
           {authState.authEnabled && (
             <button
               type="button"
@@ -438,6 +537,47 @@ export function App() {
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto p-5 md:p-8">
         <div className="mx-auto max-w-7xl space-y-6">
+          {clusterPause.paused && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-amber-500/40 bg-amber-500/10 px-5 py-3.5 shadow-lg"
+            >
+              <div className="flex items-center gap-3.5">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-500/20 text-amber-300">
+                  <PauseCircle className="h-5 w-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-amber-100">
+                      Cluster Transcoding Paused
+                    </span>
+                    {clusterPause.resume_at && (
+                      <span className="tabular-nums rounded-full bg-amber-500/20 px-2.5 py-0.5 text-[11px] font-medium text-amber-200">
+                        Auto-resumes in {formatRemaining(clusterPause.resume_at)} (at{" "}
+                        {new Date(clusterPause.resume_at).toLocaleTimeString([], {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                        )
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-xs text-amber-200/80">
+                    Active encodes are suspended in place and workers are stopped from claiming new jobs. Library scanning remains active.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={pauseBusy}
+                onClick={() => handleSetClusterPause(false)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-amber-400 disabled:opacity-50"
+              >
+                <PlayCircle className="h-4 w-4" /> Resume Now
+              </button>
+            </div>
+          )}
+
           {pendingPairs.length > 0 && (
             <div className="space-y-2.5">
               {pendingPairs.map((pair) => (
@@ -521,6 +661,7 @@ export function App() {
             <NodesView
               nodes={nodes}
               updateStatus={updateStatus}
+              clusterPause={clusterPause}
               onRefresh={loadInitialData}
               onUpdateStatusChange={setUpdateStatus}
             />

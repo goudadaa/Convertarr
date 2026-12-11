@@ -39,9 +39,10 @@ type liveNodeMeta struct {
 
 // Hub manages real-time WebSocket connections for worker nodes (/ws/node) and browser UI (/ws/ui).
 type Hub struct {
-	repo    *database.Repository
-	pairing *PairingManager
-	updater *UpdateManager
+	repo     *database.Repository
+	pairing  *PairingManager
+	updater  *UpdateManager
+	pauseMgr *PauseManager
 
 	mu           sync.RWMutex
 	nodeConns    map[string]*wsClient[protocol.NodeWSMessage]
@@ -72,6 +73,41 @@ func (h *Hub) SetPairingManager(pm *PairingManager) {
 
 func (h *Hub) SetUpdateManager(um *UpdateManager) {
 	h.updater = um
+}
+
+func (h *Hub) SetPauseManager(pm *PauseManager) {
+	h.pauseMgr = pm
+}
+
+func (h *Hub) effectiveNodePause(nodeID string) (bool, string) {
+	if h.pauseMgr == nil {
+		return false, ""
+	}
+	return h.pauseMgr.EffectiveNodePause(nodeID)
+}
+
+func (h *Hub) clusterPauseState() *protocol.ClusterPauseState {
+	if h.pauseMgr == nil {
+		return nil
+	}
+	st := h.pauseMgr.ClusterState()
+	return &st
+}
+
+func (h *Hub) ConnectedNodeIDs() []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	ids := make([]string, 0, len(h.nodeConns))
+	for id := range h.nodeConns {
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func (h *Hub) IsNodeConnected(nodeID string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.nodeConns[nodeID] != nil
 }
 
 func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
@@ -131,6 +167,13 @@ func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 			}
 			h.mu.Unlock()
 
+			paused, pauseReason := h.effectiveNodePause(node.ID)
+			if paused {
+				_ = h.repo.UpdateNodeHeartbeat(node.ID, protocol.NodeStatusPausedCourtesy, pauseReason)
+				node.Status = protocol.NodeStatusPausedCourtesy
+				node.PauseReason = pauseReason
+			}
+
 			// Send authoritative config from Controller SQLite immediately upon registration.
 			h.sendToNode(client, protocol.NodeWSMessage{
 				Type: "config_update",
@@ -138,6 +181,8 @@ func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 					Capabilities:  node.Capabilities,
 					CourtesyRules: node.CourtesyRules,
 					PathMappings:  node.PathMappings,
+					Paused:        paused,
+					PauseReason:   pauseReason,
 				},
 			})
 			h.EmitNodeUpdate(node)
@@ -199,7 +244,7 @@ func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
 				delete(h.jobTransfers, msg.JobID)
 			}
 			h.mu.Unlock()
-			_ = h.repo.UpdateNodeHeartbeat(nodeID, protocol.NodeStatusOnline, "")
+			_ = h.repo.TouchNodeHeartbeat(nodeID)
 
 			statusChanged := prevJob == nil || prevJob.Status != job.Status
 			if statusChanged || h.shouldEmitProgress(job.ID) {
@@ -266,6 +311,7 @@ func (h *Hub) sendSnapshot(client *wsClient[protocol.UIWSMessage]) {
 		Nodes:        nodes,
 		Stats:        stats,
 		PendingPairs: pendingPairs,
+		ClusterPause: h.clusterPauseState(),
 	})
 }
 
@@ -312,6 +358,9 @@ func (h *Hub) EnrichNode(node *protocol.Node) {
 	if h.updater != nil {
 		needs, _ := h.updater.NodeNeedsUpdate(node)
 		node.UpdateAvailable = needs
+	}
+	if h.pauseMgr != nil {
+		node.ManualPaused = h.pauseMgr.IsNodeManuallyPaused(node.ID)
 	}
 }
 
@@ -360,6 +409,13 @@ func (h *Hub) EmitUpdateStatus(st protocol.UpdateStatus) {
 	})
 }
 
+func (h *Hub) EmitClusterPause(st protocol.ClusterPauseState) {
+	h.broadcastUI(protocol.UIWSMessage{
+		Type:         "cluster_pause",
+		ClusterPause: &st,
+	})
+}
+
 func (h *Hub) UpdateNodeStorage(nodeID string, st *protocol.NodeStorage) {
 	if nodeID == "" || st == nil {
 		return
@@ -386,12 +442,15 @@ func (h *Hub) PushNodeConfig(node *protocol.Node) {
 	if client == nil {
 		return
 	}
+	paused, pauseReason := h.effectiveNodePause(node.ID)
 	h.sendToNode(client, protocol.NodeWSMessage{
 		Type: "config_update",
 		Config: &protocol.NodeConfigUpdate{
 			Capabilities:  node.Capabilities,
 			CourtesyRules: node.CourtesyRules,
 			PathMappings:  node.PathMappings,
+			Paused:        paused,
+			PauseReason:   pauseReason,
 		},
 	})
 }
