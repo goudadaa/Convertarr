@@ -162,8 +162,55 @@ CFG_PATH="${INSTALL_DIR}/node.json"
 echo "==> Installing Convertarr Worker Node to ${INSTALL_DIR}"
 mkdir -p "${INSTALL_DIR}" "${SCRATCH_DIR}"
 
+install_ffmpeg_linux() {
+  local SUDO=""
+  if [ "$(id -u)" -ne 0 ]; then
+    if command -v sudo >/dev/null 2>&1; then
+      SUDO="sudo"
+    else
+      echo "WARNING: ffmpeg/ffprobe not found and no root/sudo available. Please install ffmpeg." >&2
+      return 0
+    fi
+  fi
+
+  if [ -x /usr/lib/jellyfin-ffmpeg/ffmpeg ] && [ -x /usr/lib/jellyfin-ffmpeg/ffprobe ]; then
+    ${SUDO} ln -sf /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/local/bin/ffmpeg
+    ${SUDO} ln -sf /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/ffprobe
+    return 0
+  fi
+
+  if ! command -v apt-get >/dev/null 2>&1 || [ ! -r /etc/os-release ]; then
+    echo "WARNING: ffmpeg/ffprobe not found. Please install ffmpeg via your distro package manager." >&2
+    return 0
+  fi
+
+  local OS_ID OS_CODENAME ARCH
+  OS_ID=$(. /etc/os-release && echo "${ID:-}")
+  OS_CODENAME=$(. /etc/os-release && echo "${VERSION_CODENAME:-}")
+  ARCH=$(dpkg --print-architecture)
+
+  if [ "${OS_ID}" = "debian" ] || [ "${OS_ID}" = "ubuntu" ]; then
+    echo "==> ffmpeg not found; installing jellyfin-ffmpeg7 (with Intel QSV/VAAPI support)..."
+    ${SUDO} apt-get update
+    ${SUDO} apt-get install -y ca-certificates curl gnupg vainfo
+    ${SUDO} mkdir -p /etc/apt/keyrings
+    if curl -fsSL https://repo.jellyfin.org/jellyfin_team.gpg.key | ${SUDO} gpg --dearmor --yes -o /etc/apt/keyrings/jellyfin.gpg && [ -n "${OS_CODENAME}" ]; then
+      printf "Types: deb\nURIs: https://repo.jellyfin.org/%%s\nSuites: %%s\nComponents: main\nArchitectures: %%s\nSigned-By: /etc/apt/keyrings/jellyfin.gpg\n" "${OS_ID}" "${OS_CODENAME}" "${ARCH}" | ${SUDO} tee /etc/apt/sources.list.d/jellyfin.sources >/dev/null
+      if ${SUDO} apt-get update && ${SUDO} apt-get install -y jellyfin-ffmpeg7; then
+        ${SUDO} ln -sf /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/local/bin/ffmpeg
+        ${SUDO} ln -sf /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/ffprobe
+        return 0
+      fi
+    fi
+    echo "==> Falling back to distro ffmpeg package..."
+    ${SUDO} apt-get install -y ffmpeg
+  else
+    echo "WARNING: ffmpeg/ffprobe not found. Please install ffmpeg for ${OS_ID}." >&2
+  fi
+}
+
 if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
-  echo "WARNING: ffmpeg and/or ffprobe not found in PATH. Install ffmpeg before transcoding." >&2
+  install_ffmpeg_linux
 fi
 
 echo "==> Downloading node-linux-amd64 from Controller..."
@@ -191,6 +238,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
+Environment=LIBVA_DRIVER_NAME=iHD
+Environment=PATH=/usr/lib/jellyfin-ffmpeg:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=${BIN_PATH}
 Restart=always
 RestartSec=5
@@ -199,7 +248,8 @@ RestartSec=5
 WantedBy=multi-user.target
 UNIT
     systemctl daemon-reload
-    systemctl enable --now convertarr-node.service
+    systemctl enable convertarr-node.service
+    systemctl restart convertarr-node.service
     echo "==> Installed and started systemd service: convertarr-node.service"
   else
     mkdir -p "${HOME}/.config/systemd/user"
@@ -212,6 +262,8 @@ After=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${INSTALL_DIR}
+Environment=LIBVA_DRIVER_NAME=iHD
+Environment=PATH=/usr/lib/jellyfin-ffmpeg:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=${BIN_PATH}
 Restart=always
 RestartSec=5
@@ -220,7 +272,8 @@ RestartSec=5
 WantedBy=default.target
 UNIT
     systemctl --user daemon-reload
-    systemctl --user enable --now convertarr-node.service
+    systemctl --user enable convertarr-node.service
+    systemctl --user restart convertarr-node.service
     echo "==> Installed and started user systemd service: convertarr-node.service"
   fi
 else

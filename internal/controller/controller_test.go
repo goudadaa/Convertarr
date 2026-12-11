@@ -281,7 +281,8 @@ func TestPairingLifecycleAndBootstrap(t *testing.T) {
 	}{
 		{"/api/bootstrap/node.json?api_key=pair-secret-123", `"controller_url": "http://192.168.1.50:8090"`},
 		{"/api/bootstrap/windows.ps1?api_key=pair-secret-123", `node-windows-amd64.exe`},
-		{"/api/bootstrap/linux.sh?api_key=pair-secret-123", `convertarr-node.service`},
+		{"/api/bootstrap/linux.sh?api_key=pair-secret-123", `jellyfin-ffmpeg7`},
+		{"/api/bootstrap/linux.sh?api_key=pair-secret-123", `LIBVA_DRIVER_NAME=iHD`},
 	} {
 		r, err := http.Get(ts.URL + ep.path)
 		if err != nil {
