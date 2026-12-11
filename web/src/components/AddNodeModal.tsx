@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Check, Copy, Download, Radio, Terminal, Zap } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertCircle, Check, Copy, Download, Radio, Terminal, Zap } from "lucide-react";
 import type { ClusterSettings } from "../types";
 import { Modal } from "./Modal";
 
@@ -11,9 +11,44 @@ interface AddNodeModalProps {
 
 type ModalTab = "auto" | "installer" | "manual";
 
+function legacyCopy(text: string): boolean {
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const container =
+    previousFocus?.closest("dialog") ??
+    document.querySelector<HTMLDialogElement>("dialog[open]") ??
+    document.body;
+
+  const field = Object.assign(document.createElement("textarea"), { value: text });
+  field.setAttribute("readonly", "");
+  field.style.cssText =
+    "position:fixed;inset-block-start:0;inset-inline-start:0;opacity:0;pointer-events:none";
+  container.append(field);
+  field.focus({ preventScroll: true });
+  field.select();
+  field.setSelectionRange(0, text.length);
+
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+    previousFocus?.focus({ preventScroll: true });
+  }
+}
+
 export function AddNodeModal({ open, onClose, settings }: AddNodeModalProps) {
   const [tab, setTab] = useState<ModalTab>("auto");
-  const [copied, setCopied] = useState<string | null>(null);
+  const [copyState, setCopyState] = useState<{ id: string; ok: boolean } | null>(null);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
 
   const apiKey = settings?.api_key || "";
   const baseURL = settings?.lan_url || window.location.origin;
@@ -28,13 +63,56 @@ export function AddNodeModal({ open, onClose, settings }: AddNodeModalProps) {
   const linuxCmd = `./node-linux-amd64 --controller "${baseURL}" --api-key "${apiKey}" --scratch ./scratch`;
 
   const copy = async (id: string, text: string) => {
-    await navigator.clipboard.writeText(text);
-    setCopied(id);
-    setTimeout(() => setCopied(null), 2000);
+    if (!text) return;
+    let ok = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        ok = true;
+      } catch {
+        ok = legacyCopy(text);
+      }
+    } else {
+      ok = legacyCopy(text);
+    }
+
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+    }
+    setCopyState({ id, ok });
+    timerRef.current = window.setTimeout(() => {
+      setCopyState(null);
+      timerRef.current = null;
+    }, 2000);
+  };
+
+  const renderCopyContent = (id: string) => {
+    if (copyState?.id === id) {
+      return copyState.ok ? (
+        <>
+          <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+          <span className="text-emerald-300">Copied</span>
+        </>
+      ) : (
+        <>
+          <AlertCircle className="h-3.5 w-3.5 text-rose-400" aria-hidden="true" />
+          <span className="text-rose-400">Copy failed</span>
+        </>
+      );
+    }
+    return (
+      <>
+        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+        <span>Copy</span>
+      </>
+    );
   };
 
   return (
     <Modal open={open} onClose={onClose} lightDismiss title="Add Worker Node">
+      <span role="status" className="sr-only">
+        {copyState ? (copyState.ok ? "Copied" : "Copy failed") : ""}
+      </span>
       <div className="space-y-4 text-xs text-slate-300">
         <div className="flex flex-wrap gap-1.5 border-b border-slate-800 pb-3">
           <button
@@ -152,8 +230,7 @@ export function AddNodeModal({ open, onClose, settings }: AddNodeModalProps) {
                     onClick={() => copy("ps1", psOneLiner)}
                     className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
                   >
-                    {copied === "ps1" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    {copied === "ps1" ? "Copied" : "Copy"}
+                    {renderCopyContent("ps1")}
                   </button>
                 </div>
               </div>
@@ -177,8 +254,7 @@ export function AddNodeModal({ open, onClose, settings }: AddNodeModalProps) {
                     onClick={() => copy("sh", bashOneLiner)}
                     className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
                   >
-                    {copied === "sh" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    {copied === "sh" ? "Copied" : "Copy"}
+                    {renderCopyContent("sh")}
                   </button>
                 </div>
               </div>
@@ -202,8 +278,7 @@ export function AddNodeModal({ open, onClose, settings }: AddNodeModalProps) {
                   onClick={() => copy("key", apiKey)}
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-slate-200 hover:bg-slate-700"
                 >
-                  {copied === "key" ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
-                  Copy
+                  {renderCopyContent("key")}
                 </button>
               </div>
             </div>
@@ -216,8 +291,7 @@ export function AddNodeModal({ open, onClose, settings }: AddNodeModalProps) {
                   onClick={() => copy("win", winCmd)}
                   className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
                 >
-                  {copied === "win" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                  {copied === "win" ? "Copied" : "Copy"}
+                  {renderCopyContent("win")}
                 </button>
               </div>
               <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
@@ -233,8 +307,7 @@ export function AddNodeModal({ open, onClose, settings }: AddNodeModalProps) {
                   onClick={() => copy("lin", linuxCmd)}
                   className="inline-flex items-center gap-1 text-indigo-400 hover:text-indigo-300"
                 >
-                  {copied === "lin" ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                  {copied === "lin" ? "Copied" : "Copy"}
+                  {renderCopyContent("lin")}
                 </button>
               </div>
               <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[11px] text-slate-200">
