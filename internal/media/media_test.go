@@ -74,7 +74,12 @@ func TestBuildEncodeArgs(t *testing.T) {
 	for _, want := range []string{
 		"-c:v hevc_nvenc",
 		"-preset p7",
-		"-cq 22",
+		"-cq 24",
+		"-multipass fullres",
+		"-rc-lookahead 32",
+		"-spatial-aq 1",
+		"-temporal-aq 1",
+		"-b_ref_mode middle",
 		"-pix_fmt p010le",
 		"-profile:v main10",
 		"-color_primaries bt2020",

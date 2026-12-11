@@ -117,13 +117,24 @@ func encoderPresetArgs(encoder string, tier protocol.QualityTier, is10Bit bool, 
 		var preset, cq string
 		switch tier {
 		case protocol.QualityHighFidelity:
-			preset, cq = "p7", "22"
+			preset, cq = "p7", "24"
 		case protocol.QualityCompact:
-			preset, cq = "p5", "30"
+			preset, cq = "p5", "32"
 		default:
-			preset, cq = "p6", "26"
+			preset, cq = "p6", "28"
 		}
-		args := []string{"-c:v", "hevc_nvenc", "-preset", preset, "-rc", "vbr", "-cq", cq, "-b:v", "0"}
+		args := []string{
+			"-c:v", "hevc_nvenc",
+			"-preset", preset,
+			"-rc", "vbr",
+			"-cq", cq,
+			"-b:v", "0",
+			"-multipass", "fullres",
+			"-rc-lookahead", "32",
+			"-spatial-aq", "1",
+			"-temporal-aq", "1",
+			"-b_ref_mode", "middle",
+		}
 		if is10Bit {
 			args = append(args, "-pix_fmt", "p010le", "-profile:v", "main10")
 		}
