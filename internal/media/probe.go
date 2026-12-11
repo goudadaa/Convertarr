@@ -81,6 +81,7 @@ func Probe(ctx context.Context, filePath string) (*ProbeSummary, error) {
 		"-show_streams",
 		filePath,
 	)
+	hideConsoleWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -213,6 +214,7 @@ func testEncoder(ctx context.Context, encoder string) bool {
 	args = append(args, "-c:v", encoder, "-f", "null", "-")
 
 	cmd := exec.CommandContext(testCtx, "ffmpeg", args...)
+	hideConsoleWindow(cmd)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
