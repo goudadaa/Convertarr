@@ -1,0 +1,296 @@
+package controller
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"convertarr/internal/database"
+	"convertarr/internal/protocol"
+	"convertarr/internal/scanner"
+)
+
+func TestCommitModesAndRangeAPI(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := database.NewRepository(db)
+	hub := NewHub(repo)
+	sc := scanner.NewScanner(repo, hub)
+	srv := NewServer(repo, hub, sc, "secret-key", "ui-pass")
+
+	srcDir := t.TempDir()
+	mirrorDir := t.TempDir()
+	archiveDir := t.TempDir()
+
+	// Helper to test each commit mode
+	testMode := func(mode protocol.OutputMode, rel string, dest, arch string) {
+		t.Helper()
+		srcFile := filepath.Join(srcDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(srcFile), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(srcFile, []byte("original-source-bytes-0123456789"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		lib := &protocol.Library{
+			Name:            string(mode),
+			SourcePath:      srcDir,
+			OutputMode:      mode,
+			DestinationPath: dest,
+			ArchivePath:     arch,
+			Enabled:         true,
+		}
+		if err := repo.CreateLibrary(lib); err != nil {
+			t.Fatal(err)
+		}
+
+		job, err := repo.UpsertScannedJob(&protocol.Job{
+			LibraryID:          lib.ID,
+			RelativePath:       rel,
+			OutputRelativePath: scanner.ReplaceExtWithMKV(rel),
+			SourceSizeBytes:    32,
+			SourceMtime:        100,
+			Status:             protocol.JobStatusPending,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		payload := []byte("encoded-mkv-bytes")
+		res, err := CommitTranscode(job, lib, bytes.NewReader(payload), int64(len(payload)))
+		if err != nil {
+			t.Fatalf("CommitTranscode(%s): %v", mode, err)
+		}
+		if _, err := repo.CompleteJob(job.ID, res.OutputSizeBytes, res.OutputRelPath, res.OutputMtime, "libx265"); err != nil {
+			t.Fatalf("CompleteJob(%s): %v", mode, err)
+		}
+		if res.OutputSizeBytes != int64(len(payload)) {
+			t.Fatalf("expected size %d, got %d", len(payload), res.OutputSizeBytes)
+		}
+
+		switch mode {
+		case protocol.OutputModeOverwrite:
+			if _, err := os.Stat(srcFile); !os.IsNotExist(err) {
+				t.Fatalf("expected original .mp4 removed in overwrite mode")
+			}
+			if _, err := os.Stat(filepath.Join(srcDir, filepath.FromSlash(res.OutputRelPath))); err != nil {
+				t.Fatalf("expected new .mkv in source dir: %v", err)
+			}
+		case protocol.OutputModeMirror:
+			if _, err := os.Stat(srcFile); err != nil {
+				t.Fatalf("expected original kept in mirror mode")
+			}
+			if _, err := os.Stat(filepath.Join(mirrorDir, filepath.FromSlash(res.OutputRelPath))); err != nil {
+				t.Fatalf("expected .mkv in mirror dir: %v", err)
+			}
+		case protocol.OutputModeArchive:
+			if _, err := os.Stat(srcFile); !os.IsNotExist(err) {
+				t.Fatalf("expected original moved out of source dir in archive mode")
+			}
+			if _, err := os.Stat(filepath.Join(archiveDir, filepath.FromSlash(rel))); err != nil {
+				t.Fatalf("expected original in archive dir: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(srcDir, filepath.FromSlash(res.OutputRelPath))); err != nil {
+				t.Fatalf("expected .mkv in source dir in archive mode: %v", err)
+			}
+		}
+	}
+
+	testMode(protocol.OutputModeOverwrite, "ov/movie.mp4", "", "")
+	testMode(protocol.OutputModeMirror, "mi/movie.mp4", mirrorDir, "")
+	testMode(protocol.OutputModeArchive, "ar/movie.mp4", "", archiveDir)
+
+	// Test API Auth & HTTP Range source download
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Unauthenticated UI call should return 401 when uiPassword is set
+	resp, err := http.Get(ts.URL + "/api/libraries")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without login, got %d", resp.StatusCode)
+	}
+
+	// Node bearer auth on /api/nodes/node-x/claim without node registered -> 404
+	req, _ := http.NewRequest("POST", ts.URL+"/api/nodes/node-x/claim", strings.NewReader(`{"encoder":"libx265"}`))
+	req.Header.Set("Authorization", "Bearer secret-key")
+	resp2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unregistered node claim, got %d", resp2.StatusCode)
+	}
+
+	// Register node, create pending job, claim and test HTTP Range download
+	if _, err := repo.UpsertNodeRegistration("node-x", "worker", "linux", "amd64", protocol.Capabilities{CPU: true}); err != nil {
+		t.Fatal(err)
+	}
+	lib := &protocol.Library{Name: "RangeLib", SourcePath: srcDir, OutputMode: protocol.OutputModeOverwrite, Enabled: true}
+	if err := repo.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "range.mp4"), []byte("0123456789abcdef"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	job, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID:          lib.ID,
+		RelativePath:       "range.mp4",
+		OutputRelativePath: "range.mkv",
+		SourceSizeBytes:    16,
+		Status:             protocol.JobStatusPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reqClaim, _ := http.NewRequest("POST", ts.URL+"/api/nodes/node-x/claim", strings.NewReader(`{"encoder":"libx265"}`))
+	reqClaim.Header.Set("Authorization", "Bearer secret-key")
+	respClaim, err := http.DefaultClient.Do(reqClaim)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cr protocol.ClaimResponse
+	if err := json.NewDecoder(respClaim.Body).Decode(&cr); err != nil {
+		t.Fatal(err)
+	}
+	respClaim.Body.Close()
+	if cr.Job.ID != job.ID {
+		t.Fatalf("expected claimed job %d, got %d", job.ID, cr.Job.ID)
+	}
+
+	// Range download bytes=4-9 -> "456789"
+	reqRange, _ := http.NewRequest("GET", fmt.Sprintf("%s/api/jobs/%d/source", ts.URL, job.ID), nil)
+	reqRange.Header.Set("Authorization", "Bearer secret-key")
+	reqRange.Header.Set("Range", "bytes=4-9")
+	respRange, err := http.DefaultClient.Do(reqRange)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respRange.Body.Close()
+	if respRange.StatusCode != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %d", respRange.StatusCode)
+	}
+	buf := make([]byte, 16)
+	n, _ := respRange.Body.Read(buf)
+	if string(buf[:n]) != "456789" {
+		t.Fatalf("expected '456789', got %q", string(buf[:n]))
+	}
+}
+
+func TestPairingLifecycleAndBootstrap(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := database.NewRepository(db)
+	hub := NewHub(repo)
+	sc := scanner.NewScanner(repo, hub)
+	srv := NewServer(repo, hub, sc, "pair-secret-123", "ui-pass")
+	srv.SetOnboardingOptions("http://192.168.1.50:8090", 8091, "")
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Unauthenticated node sends pairing request
+	pairBody := `{"node_id":"node-pair-1","name":"LivingRoom","os":"windows","arch":"amd64","capabilities":{"nvenc":true,"cpu":true}}`
+	resp, err := http.Post(ts.URL+"/api/pair/request", "application/json", strings.NewReader(pairBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pr protocol.PairResponse
+	if err := json.NewDecoder(resp.Body).Decode(&pr); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if pr.PairID == "" || pr.Code == "" {
+		t.Fatalf("expected pair_id and code, got %+v", pr)
+	}
+
+	// 2. Poll before approval -> pending
+	respPoll, err := http.Get(fmt.Sprintf("%s/api/pair/status/%s?node_id=node-pair-1", ts.URL, pr.PairID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st protocol.PairStatusResponse
+	_ = json.NewDecoder(respPoll.Body).Decode(&st)
+	respPoll.Body.Close()
+	if st.Status != "pending" || st.APIKey != "" {
+		t.Fatalf("expected pending without key, got %+v", st)
+	}
+
+	// 3. UI approves (using Bearer auth in test)
+	appReq, _ := http.NewRequest("POST", fmt.Sprintf("%s/api/pair/%s/approve", ts.URL, pr.PairID), nil)
+	appReq.Header.Set("Authorization", "Bearer pair-secret-123")
+	appResp, err := http.DefaultClient.Do(appReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appResp.Body.Close()
+	if appResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on approve, got %d", appResp.StatusCode)
+	}
+
+	// 4. First poll after approval -> approved with API key
+	respPoll2, err := http.Get(fmt.Sprintf("%s/api/pair/status/%s?node_id=node-pair-1", ts.URL, pr.PairID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st2 protocol.PairStatusResponse
+	_ = json.NewDecoder(respPoll2.Body).Decode(&st2)
+	respPoll2.Body.Close()
+	if st2.Status != "approved" || st2.APIKey != "pair-secret-123" {
+		t.Fatalf("expected approved with api key, got %+v", st2)
+	}
+
+	// 5. Second poll after key delivered -> expired (one-time delivery)
+	respPoll3, err := http.Get(fmt.Sprintf("%s/api/pair/status/%s?node_id=node-pair-1", ts.URL, pr.PairID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st3 protocol.PairStatusResponse
+	_ = json.NewDecoder(respPoll3.Body).Decode(&st3)
+	respPoll3.Body.Close()
+	if st3.Status != "expired" || st3.APIKey != "" {
+		t.Fatalf("expected expired after one-time delivery, got %+v", st3)
+	}
+
+	// 6. Test bootstrap endpoints with ?api_key= query auth
+	for _, ep := range []struct {
+		path string
+		want string
+	}{
+		{"/api/bootstrap/node.json?api_key=pair-secret-123", `"controller_url": "http://192.168.1.50:8090"`},
+		{"/api/bootstrap/windows.ps1?api_key=pair-secret-123", `node-windows-amd64.exe`},
+		{"/api/bootstrap/linux.sh?api_key=pair-secret-123", `convertarr-node.service`},
+	} {
+		r, err := http.Get(ts.URL + ep.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusOK || !strings.Contains(string(b), ep.want) {
+			t.Fatalf("bootstrap %s failed (HTTP %d): %s", ep.path, r.StatusCode, string(b))
+		}
+	}
+}
+

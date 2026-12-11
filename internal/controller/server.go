@@ -1,0 +1,739 @@
+package controller
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"convertarr/internal/database"
+	"convertarr/internal/protocol"
+	"convertarr/internal/scanner"
+	"convertarr/web"
+)
+
+type Server struct {
+	repo          *database.Repository
+	hub           *Hub
+	scanner       *scanner.Scanner
+	auth          *AuthManager
+	pairing       *PairingManager
+	apiKey        string
+	lanURL        string
+	discoveryPort int
+	binariesDir   string
+	handler       http.Handler
+}
+
+func NewServer(repo *database.Repository, hub *Hub, sc *scanner.Scanner, apiKey, uiPassword string) *Server {
+	pm := NewPairingManager()
+	hub.SetPairingManager(pm)
+	s := &Server{
+		repo:    repo,
+		hub:     hub,
+		scanner: sc,
+		auth:    NewAuthManager(apiKey, uiPassword),
+		pairing: pm,
+		apiKey:  apiKey,
+	}
+	s.handler = s.routes()
+	return s
+}
+
+func (s *Server) SetOnboardingOptions(lanURL string, discoveryPort int, binariesDir string) {
+	s.lanURL = strings.TrimRight(lanURL, "/")
+	s.discoveryPort = discoveryPort
+	s.binariesDir = binariesDir
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+// StartLeaseReaper checks every 15s for nodes whose heartbeat is older than 60s
+// and requeues their active jobs (up to 3 retries).
+func (s *Server) StartLeaseReaper(ctx context.Context) {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			staleNodes, affectedJobs, err := s.repo.RequeueStaleJobs(60*time.Second, 3)
+			if err != nil {
+				log.Printf("[reaper] error: %v", err)
+				continue
+			}
+			for _, nid := range staleNodes {
+				if n, err := s.repo.GetNode(nid); err == nil {
+					s.hub.EmitNodeUpdate(n)
+				}
+			}
+			for _, jid := range affectedJobs {
+				if j, err := s.repo.GetJob(jid); err == nil {
+					s.hub.EmitJobUpdate(j)
+				}
+			}
+			if len(staleNodes) > 0 || len(affectedJobs) > 0 {
+				s.hub.EmitStatsUpdate()
+			}
+		}
+	}
+}
+
+func (s *Server) routes() http.Handler {
+	mux := http.NewServeMux()
+
+	// Public / Auth endpoints
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	mux.HandleFunc("GET /api/auth/status", s.auth.HandleAuthStatus)
+	mux.HandleFunc("POST /api/auth/login", s.auth.HandleLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.auth.HandleLogout)
+
+	// UI & Cluster APIs
+	mux.HandleFunc("GET /api/settings", s.auth.RequireUIAuth(s.handleGetSettings))
+	mux.HandleFunc("GET /api/stats", s.auth.RequireUIAuth(s.handleGetStats))
+
+	mux.HandleFunc("GET /api/libraries", s.auth.RequireUIAuth(s.handleListLibraries))
+	mux.HandleFunc("POST /api/libraries", s.auth.RequireUIAuth(s.handleCreateLibrary))
+	mux.HandleFunc("PUT /api/libraries/{id}", s.auth.RequireUIAuth(s.handleUpdateLibrary))
+	mux.HandleFunc("DELETE /api/libraries/{id}", s.auth.RequireUIAuth(s.handleDeleteLibrary))
+	mux.HandleFunc("POST /api/libraries/{id}/scan", s.auth.RequireUIAuth(s.handleScanLibrary))
+	mux.HandleFunc("POST /api/scan", s.auth.RequireUIAuth(s.handleScanAll))
+
+	mux.HandleFunc("GET /api/nodes", s.auth.RequireUIAuth(s.handleListNodes))
+	mux.HandleFunc("PUT /api/nodes/{id}", s.auth.RequireUIAuth(s.handleUpdateNode))
+	mux.HandleFunc("DELETE /api/nodes/{id}", s.auth.RequireUIAuth(s.handleDeleteNode))
+
+	mux.HandleFunc("GET /api/jobs", s.auth.RequireUIAuth(s.handleListJobs))
+	mux.HandleFunc("GET /api/jobs/{id}", s.auth.RequireUIAuth(s.handleGetJob))
+	mux.HandleFunc("POST /api/jobs/{id}/retry", s.auth.RequireUIAuth(s.handleRetryJob))
+	mux.HandleFunc("POST /api/jobs/{id}/override-skip", s.auth.RequireUIAuth(s.handleOverrideSkipJob))
+	mux.HandleFunc("DELETE /api/jobs/{id}", s.auth.RequireUIAuth(s.handleDeleteJob))
+
+	// Worker Node APIs (API key required)
+	mux.HandleFunc("POST /api/nodes/{id}/claim", s.auth.RequireNodeAuth(s.handleClaimJob))
+	mux.HandleFunc("GET /api/jobs/{id}/source", s.auth.RequireNodeAuth(s.handleDownloadSource))
+	mux.HandleFunc("POST /api/jobs/{id}/result", s.auth.RequireNodeAuth(s.handleUploadResult))
+	mux.HandleFunc("POST /api/jobs/{id}/skip", s.auth.RequireNodeAuth(s.handleNodeSkipJob))
+	mux.HandleFunc("POST /api/jobs/{id}/fail", s.auth.RequireNodeAuth(s.handleNodeFailJob))
+
+	// LAN Pairing & 1-Click Bootstrap
+	mux.HandleFunc("POST /api/pair/request", s.handlePairRequest)
+	mux.HandleFunc("GET /api/pair/status/{id}", s.handlePairStatus)
+	mux.HandleFunc("GET /api/pair/pending", s.auth.RequireUIAuth(s.handleListPendingPairs))
+	mux.HandleFunc("POST /api/pair/{id}/approve", s.auth.RequireUIAuth(s.handleApprovePair))
+	mux.HandleFunc("POST /api/pair/{id}/reject", s.auth.RequireUIAuth(s.handleRejectPair))
+
+	mux.HandleFunc("GET /api/bootstrap/node.json", s.auth.RequireUIAuth(s.handleBootstrapNodeJSON))
+	mux.HandleFunc("GET /api/bootstrap/binary/{target}", s.auth.RequireUIAuth(s.handleBootstrapBinary))
+	mux.HandleFunc("GET /api/bootstrap/windows.ps1", s.auth.RequireUIAuth(s.handleBootstrapWindowsPS1))
+	mux.HandleFunc("GET /api/bootstrap/linux.sh", s.auth.RequireUIAuth(s.handleBootstrapLinuxSH))
+
+	// WebSockets
+	mux.HandleFunc("GET /ws/node", s.auth.RequireNodeAuth(s.hub.HandleNodeWS))
+	mux.HandleFunc("GET /ws/ui", s.auth.RequireUIAuth(s.hub.HandleUIWS))
+
+	// Embedded SPA fallback
+	mux.Handle("/", s.spaHandler())
+
+	return mux
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+	_, _, hasWin := FindNodeBinary(s.binariesDir, "windows")
+	_, _, hasLin := FindNodeBinary(s.binariesDir, "linux")
+	writeJSON(w, http.StatusOK, map[string]any{
+		"api_key":        s.apiKey,
+		"auth_enabled":   s.auth.UIAuthEnabled(),
+		"lan_url":        s.effectiveBaseURL(r),
+		"discovery_port": s.discoveryPort,
+		"binaries_available": map[string]bool{
+			"windows": hasWin,
+			"linux":   hasLin,
+		},
+	})
+}
+
+func (s *Server) handlePairRequest(w http.ResponseWriter, r *http.Request) {
+	var req protocol.PairRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if strings.TrimSpace(req.NodeID) == "" || strings.TrimSpace(req.Name) == "" {
+		writeJSONError(w, http.StatusBadRequest, "node_id and name are required")
+		return
+	}
+	pair := s.pairing.CreateOrRefresh(req, r.RemoteAddr)
+	s.hub.EmitPairRequest(pair)
+	writeJSON(w, http.StatusOK, protocol.PairResponse{
+		PairID: pair.ID,
+		Code:   pair.Code,
+	})
+}
+
+func (s *Server) handlePairStatus(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	nodeID := r.URL.Query().Get("node_id")
+	status := s.pairing.PollStatus(id, nodeID)
+	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *Server) handleListPendingPairs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.pairing.ListPending())
+}
+
+func (s *Server) handleApprovePair(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	pair, ok := s.pairing.Approve(id, s.apiKey)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "pairing request not found or already resolved")
+		return
+	}
+	s.hub.EmitPairResolved(pair.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"approved": true, "pair_id": pair.ID})
+}
+
+func (s *Server) handleRejectPair(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	pair, ok := s.pairing.Reject(id)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "pairing request not found or already resolved")
+		return
+	}
+	s.hub.EmitPairResolved(pair.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"rejected": true, "pair_id": pair.ID})
+}
+
+func (s *Server) handleGetStats(w http.ResponseWriter, r *http.Request) {
+	stats, err := s.repo.GetDashboardStats()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
+}
+
+func (s *Server) handleListLibraries(w http.ResponseWriter, r *http.Request) {
+	libs, err := s.repo.ListLibraries()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, libs)
+}
+
+func (s *Server) handleCreateLibrary(w http.ResponseWriter, r *http.Request) {
+	var lib protocol.Library
+	if err := json.NewDecoder(r.Body).Decode(&lib); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := validateLibraryInput(&lib); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.repo.CreateLibrary(&lib); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if lib.Enabled {
+		go func(id int64) {
+			_, _ = s.scanner.ScanLibrary(context.Background(), id)
+		}(lib.ID)
+	}
+	writeJSON(w, http.StatusCreated, lib)
+}
+
+func (s *Server) handleUpdateLibrary(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid library id")
+		return
+	}
+	var lib protocol.Library
+	if err := json.NewDecoder(r.Body).Decode(&lib); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	lib.ID = id
+	if err := validateLibraryInput(&lib); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.repo.UpdateLibrary(&lib); err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "library not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	updated, _ := s.repo.GetLibrary(id)
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleDeleteLibrary(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid library id")
+		return
+	}
+	if err := s.repo.DeleteLibrary(id); err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "library not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.EmitStatsUpdate()
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleScanLibrary(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid library id")
+		return
+	}
+	if _, err := s.repo.GetLibrary(id); err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "library not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	go func() {
+		_, _ = s.scanner.ScanLibrary(context.Background(), id)
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{"scanning": true, "library_id": id})
+}
+
+func (s *Server) handleScanAll(w http.ResponseWriter, r *http.Request) {
+	go func() {
+		s.scanner.ScanAll(context.Background())
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]bool{"scanning": true})
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	nodes, err := s.repo.ListNodes()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for i := range nodes {
+		s.hub.EnrichNode(&nodes[i])
+	}
+	writeJSON(w, http.StatusOK, nodes)
+}
+
+func (s *Server) handleUpdateNode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Capabilities  protocol.Capabilities  `json:"capabilities"`
+		CourtesyRules protocol.CourtesyRules `json:"courtesy_rules"`
+		PathMappings  []protocol.PathMapping `json:"path_mappings"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	node, err := s.repo.UpdateNodeConfig(id, req.Capabilities, req.CourtesyRules, req.PathMappings)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.PushNodeConfig(node)
+	s.hub.EmitNodeUpdate(node)
+	writeJSON(w, http.StatusOK, node)
+}
+
+func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if err := s.repo.DeleteNode(id); err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "node not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.EmitNodeDeleted(id)
+	s.hub.EmitStatsUpdate()
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var libID int64
+	if raw := q.Get("library_id"); raw != "" {
+		libID, _ = strconv.ParseInt(raw, 10, 64)
+	}
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	offset, _ := strconv.Atoi(q.Get("offset"))
+
+	jobs, total, err := s.repo.ListJobs(database.JobFilter{
+		Status:    q.Get("status"),
+		LibraryID: libID,
+		Search:    q.Get("search"),
+		Limit:     limit,
+		Offset:    offset,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"jobs":  jobs,
+		"total": total,
+	})
+}
+
+func (s *Server) handleGetJob(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	job, err := s.repo.GetJob(id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleRetryJob(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	prev, _ := s.repo.GetJob(id)
+	if prev != nil && prev.AssignedNodeID != "" {
+		s.hub.SendJobCancel(prev.AssignedNodeID, prev.ID)
+	}
+	job, err := s.repo.RetryJob(id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.EmitJobUpdate(job)
+	s.hub.EmitStatsUpdate()
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleOverrideSkipJob(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	job, err := s.repo.OverrideSkipJob(id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.EmitJobUpdate(job)
+	s.hub.EmitStatsUpdate()
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	prev, _ := s.repo.GetJob(id)
+	if prev != nil && prev.AssignedNodeID != "" {
+		s.hub.SendJobCancel(prev.AssignedNodeID, prev.ID)
+	}
+	if err := s.repo.DeleteJob(id); err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.EmitJobDeleted(id)
+	s.hub.EmitStatsUpdate()
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleClaimJob(w http.ResponseWriter, r *http.Request) {
+	nodeID := r.PathValue("id")
+	var req protocol.ClaimRequest
+	_ = json.NewDecoder(r.Body).Decode(&req)
+
+	node, err := s.repo.GetNode(nodeID)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "node not registered")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if node.Status == protocol.NodeStatusPausedCourtesy {
+		writeJSONError(w, http.StatusConflict, "node is paused by courtesy rules")
+		return
+	}
+
+	job, lib, err := s.repo.ClaimNextPendingJob(nodeID, req.Encoder)
+	if err != nil {
+		if errors.Is(err, database.ErrNoPendingJob) {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	sourceFullPath := filepath.Join(lib.SourcePath, filepath.FromSlash(job.RelativePath))
+	s.hub.EmitJobUpdate(job)
+	s.hub.EmitStatsUpdate()
+
+	writeJSON(w, http.StatusOK, protocol.ClaimResponse{
+		Job:               *job,
+		SourceFullPath:    sourceFullPath,
+		QualityTier:       lib.QualityTier,
+		MinSavingsPercent: lib.MinSavingsPercent,
+		ExtraFFmpegArgs:   lib.ExtraFFmpegArgs,
+	})
+}
+
+func (s *Server) handleDownloadSource(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	job, err := s.repo.GetJob(id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	lib, err := s.repo.GetLibrary(job.LibraryID)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "library not found")
+		return
+	}
+
+	fullPath := filepath.Join(lib.SourcePath, filepath.FromSlash(job.RelativePath))
+	f, err := os.Open(fullPath)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "source file missing on controller")
+		return
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// http.ServeContent handles HTTP/1.1 Range requests automatically.
+	http.ServeContent(w, r, filepath.Base(fullPath), st.ModTime(), f)
+}
+
+func (s *Server) handleUploadResult(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	job, err := s.repo.GetJob(id)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	lib, err := s.repo.GetLibrary(job.LibraryID)
+	if err != nil {
+		writeJSONError(w, http.StatusNotFound, "library not found")
+		return
+	}
+
+	expectedSize, _ := strconv.ParseInt(r.Header.Get("X-Output-Size"), 10, 64)
+	encoder := r.Header.Get("X-Encoder-Used")
+
+	res, err := CommitTranscode(job, lib, r.Body, expectedSize)
+	if err != nil {
+		failed, _ := s.repo.FailJob(job.ID, "commit error: "+err.Error())
+		s.hub.EmitJobUpdate(failed)
+		s.hub.EmitStatsUpdate()
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	completed, err := s.repo.CompleteJob(job.ID, res.OutputSizeBytes, res.OutputRelPath, res.OutputMtime, encoder)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.EmitJobUpdate(completed)
+	s.hub.EmitStatsUpdate()
+	writeJSON(w, http.StatusOK, completed)
+}
+
+func (s *Server) handleNodeSkipJob(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	var req protocol.SkipReport
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.Reason == "" {
+		req.Reason = "Skipped by worker"
+	}
+	job, err := s.repo.SkipJob(id, req.Reason)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.EmitJobUpdate(job)
+	s.hub.EmitStatsUpdate()
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleNodeFailJob(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	var req protocol.FailReport
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.Error == "" {
+		req.Error = "Unknown worker error"
+	}
+	job, err := s.repo.FailJob(id, req.Error)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.EmitJobUpdate(job)
+	s.hub.EmitStatsUpdate()
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) spaHandler() http.Handler {
+	sub, err := fs.Sub(web.DistFS, "dist")
+	if err != nil {
+		return http.NotFoundHandler()
+	}
+	fileServer := http.FileServer(http.FS(sub))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/ws/") {
+			writeJSONError(w, http.StatusNotFound, "not found")
+			return
+		}
+		clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(r.URL.Path)), "/")
+		if clean == "" || clean == "." {
+			clean = "index.html"
+		}
+		if f, err := sub.Open(clean); err == nil {
+			_ = f.Close()
+			if clean == "index.html" {
+				w.Header().Set("Cache-Control", "no-cache")
+			} else if strings.HasPrefix(clean, "assets/") {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			}
+			fileServer.ServeHTTP(w, r)
+			return
+		}
+		// SPA history fallback -> index.html
+		data, err := fs.ReadFile(sub, "index.html")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(data)
+	})
+}
+
+func validateLibraryInput(lib *protocol.Library) error {
+	if strings.TrimSpace(lib.Name) == "" {
+		return errors.New("library name is required")
+	}
+	if strings.TrimSpace(lib.SourcePath) == "" {
+		return errors.New("source_path is required")
+	}
+	switch lib.OutputMode {
+	case "", protocol.OutputModeOverwrite:
+		lib.OutputMode = protocol.OutputModeOverwrite
+	case protocol.OutputModeMirror:
+		if strings.TrimSpace(lib.DestinationPath) == "" {
+			return errors.New("destination_path is required for mirror mode")
+		}
+	case protocol.OutputModeArchive:
+		if strings.TrimSpace(lib.ArchivePath) == "" {
+			return errors.New("archive_path is required for archive mode")
+		}
+	default:
+		return errors.New("invalid output_mode")
+	}
+	switch lib.QualityTier {
+	case "", protocol.QualityBalanced, protocol.QualityHighFidelity, protocol.QualityCompact:
+		if lib.QualityTier == "" {
+			lib.QualityTier = protocol.QualityBalanced
+		}
+	default:
+		return errors.New("invalid quality_tier")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}

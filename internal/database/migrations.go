@@ -1,0 +1,83 @@
+package database
+
+import "database/sql"
+
+func migrate(db *sql.DB) error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS settings (
+			key TEXT PRIMARY KEY,
+			value TEXT NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS libraries (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			source_path TEXT NOT NULL,
+			output_mode TEXT NOT NULL DEFAULT 'overwrite',
+			destination_path TEXT NOT NULL DEFAULT '',
+			archive_path TEXT NOT NULL DEFAULT '',
+			skip_if_already_hevc INTEGER NOT NULL DEFAULT 1,
+			min_bitrate_kbps INTEGER NOT NULL DEFAULT 0,
+			min_savings_percent REAL NOT NULL DEFAULT 10.0,
+			quality_tier TEXT NOT NULL DEFAULT 'balanced',
+			keep_languages TEXT NOT NULL DEFAULT '["eng","und"]',
+			keep_default_audio INTEGER NOT NULL DEFAULT 1,
+			keep_forced_subs INTEGER NOT NULL DEFAULT 1,
+			extra_ffmpeg_args TEXT NOT NULL DEFAULT '',
+			enabled INTEGER NOT NULL DEFAULT 1,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE IF NOT EXISTS nodes (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL,
+			os TEXT NOT NULL DEFAULT '',
+			arch TEXT NOT NULL DEFAULT '',
+			capabilities_json TEXT NOT NULL,
+			courtesy_rules_json TEXT NOT NULL,
+			path_mappings_json TEXT NOT NULL DEFAULT '[]',
+			status TEXT NOT NULL DEFAULT 'online',
+			pause_reason TEXT NOT NULL DEFAULT '',
+			last_heartbeat DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE TABLE IF NOT EXISTS jobs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			library_id INTEGER NOT NULL REFERENCES libraries(id) ON DELETE CASCADE,
+			relative_path TEXT NOT NULL,
+			output_relative_path TEXT NOT NULL DEFAULT '',
+			source_size_bytes INTEGER NOT NULL DEFAULT 0,
+			source_mtime INTEGER NOT NULL DEFAULT 0,
+			output_mtime INTEGER NOT NULL DEFAULT 0,
+			source_codec TEXT NOT NULL DEFAULT '',
+			source_bitrate_kbps INTEGER NOT NULL DEFAULT 0,
+			duration_sec REAL NOT NULL DEFAULT 0,
+			stream_map_json TEXT NOT NULL DEFAULT '{}',
+			status TEXT NOT NULL DEFAULT 'pending',
+			skip_reason TEXT NOT NULL DEFAULT '',
+			force_encode INTEGER NOT NULL DEFAULT 0,
+			assigned_node_id TEXT NOT NULL DEFAULT '',
+			output_size_bytes INTEGER NOT NULL DEFAULT 0,
+			encoder_used TEXT NOT NULL DEFAULT '',
+			progress_percent REAL NOT NULL DEFAULT 0,
+			fps REAL NOT NULL DEFAULT 0,
+			eta_sec INTEGER NOT NULL DEFAULT 0,
+			retry_count INTEGER NOT NULL DEFAULT 0,
+			error_message TEXT NOT NULL DEFAULT '',
+			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			completed_at DATETIME,
+			UNIQUE(library_id, relative_path)
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at, id);`,
+		`CREATE INDEX IF NOT EXISTS idx_jobs_assigned_node ON jobs(assigned_node_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_jobs_library ON jobs(library_id);`,
+	}
+
+	for _, stmt := range stmts {
+		if _, err := db.Exec(stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}

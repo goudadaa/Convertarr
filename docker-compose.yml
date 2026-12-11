@@ -1,0 +1,43 @@
+services:
+  controller:
+    build:
+      context: .
+      dockerfile: Dockerfile.controller
+    container_name: convertarr-controller
+    restart: unless-stopped
+    # Note: Use network_mode: host on Linux if you want UDP LAN auto-discovery broadcasts
+    # to reach other machines on your LAN without NAT.
+    ports:
+      - "8090:8090"
+      - "8091:8091/udp"
+    environment:
+      CONVERTARR_LISTEN: ":8090"
+      CONVERTARR_DB: "/data/convertarr.db"
+      CONVERTARR_SCAN_INTERVAL: "5m"
+      # Optional: protect Web UI with a login password
+      # CONVERTARR_UI_PASSWORD: "changeme"
+    volumes:
+      - ./data:/data
+      # Mount your media directories below (adjust path to match your host/NAS)
+      - ./media:/media
+
+  # Optional co-located worker node in Docker:
+  # node:
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile.node
+  #   container_name: convertarr-node
+  #   restart: unless-stopped
+  #   depends_on:
+  #     - controller
+  #   environment:
+  #     CONVERTARR_CONTROLLER: "http://controller:8090"
+  #     CONVERTARR_API_KEY: "replace-with-key-from-web-ui"
+  #     CONVERTARR_NODE_NAME: "docker-node"
+  #   volumes:
+  #     - ./scratch:/scratch
+  #   # For Intel QSV/VAAPI:
+  #   # devices:
+  #   #   - /dev/dri:/dev/dri
+  #   # For NVIDIA NVENC (requires nvidia-container-toolkit):
+  #   # gpus: all

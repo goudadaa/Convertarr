@@ -1,0 +1,385 @@
+package controller
+
+import (
+	"encoding/json"
+	"log"
+	"net/http"
+	"sync"
+	"time"
+
+	"convertarr/internal/database"
+	"convertarr/internal/protocol"
+
+	"github.com/gorilla/websocket"
+)
+
+var wsUpgrader = websocket.Upgrader{
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
+	CheckOrigin:     func(r *http.Request) bool { return true },
+}
+
+type wsClient[T any] struct {
+	conn *websocket.Conn
+	send chan T
+}
+
+// Hub manages real-time WebSocket connections for worker nodes (/ws/node) and browser UI (/ws/ui).
+type Hub struct {
+	repo    *database.Repository
+	pairing *PairingManager
+
+	mu           sync.RWMutex
+	nodeConns    map[string]*wsClient[protocol.NodeWSMessage]
+	nodeSlots    map[string][2]int // [activeGPU, activeCPU]
+	uiConns      map[*wsClient[protocol.UIWSMessage]]struct{}
+	lastProgress map[int64]time.Time
+}
+
+func NewHub(repo *database.Repository) *Hub {
+	return &Hub{
+		repo:         repo,
+		nodeConns:    make(map[string]*wsClient[protocol.NodeWSMessage]),
+		nodeSlots:    make(map[string][2]int),
+		uiConns:      make(map[*wsClient[protocol.UIWSMessage]]struct{}),
+		lastProgress: make(map[int64]time.Time),
+	}
+}
+
+func (h *Hub) SetPairingManager(pm *PairingManager) {
+	h.pairing = pm
+}
+
+func (h *Hub) HandleNodeWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+
+	client := &wsClient[protocol.NodeWSMessage]{
+		conn: conn,
+		send: make(chan protocol.NodeWSMessage, 32),
+	}
+
+	var registeredNodeID string
+	defer func() {
+		close(client.send)
+		conn.Close()
+		if registeredNodeID != "" {
+			h.mu.Lock()
+			if cur, ok := h.nodeConns[registeredNodeID]; ok && cur == client {
+				delete(h.nodeConns, registeredNodeID)
+			}
+			h.mu.Unlock()
+		}
+	}()
+
+	go writePump(client)
+
+	for {
+		var msg protocol.NodeWSMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			return
+		}
+
+		switch msg.Type {
+		case "register":
+			if msg.NodeID == "" || msg.Capabilities == nil {
+				continue
+			}
+			registeredNodeID = msg.NodeID
+			node, err := h.repo.UpsertNodeRegistration(msg.NodeID, msg.Name, msg.OS, msg.Arch, *msg.Capabilities)
+			if err != nil {
+				log.Printf("[hub] register node %s error: %v", msg.NodeID, err)
+				continue
+			}
+			h.mu.Lock()
+			h.nodeConns[msg.NodeID] = client
+			h.nodeSlots[msg.NodeID] = [2]int{msg.ActiveGPU, msg.ActiveCPU}
+			h.mu.Unlock()
+
+			// Send authoritative config from Controller SQLite immediately upon registration.
+			h.sendToNode(client, protocol.NodeWSMessage{
+				Type: "config_update",
+				Config: &protocol.NodeConfigUpdate{
+					Capabilities:  node.Capabilities,
+					CourtesyRules: node.CourtesyRules,
+					PathMappings:  node.PathMappings,
+				},
+			})
+			h.EmitNodeUpdate(node)
+			h.EmitStatsUpdate()
+
+		case "heartbeat", "status":
+			nodeID := msg.NodeID
+			if nodeID == "" {
+				nodeID = registeredNodeID
+			}
+			if nodeID == "" {
+				continue
+			}
+			status := msg.Status
+			if status == "" {
+				status = protocol.NodeStatusOnline
+			}
+			if err := h.repo.UpdateNodeHeartbeat(nodeID, status, msg.PauseReason); err != nil {
+				continue
+			}
+			h.mu.Lock()
+			h.nodeSlots[nodeID] = [2]int{msg.ActiveGPU, msg.ActiveCPU}
+			h.mu.Unlock()
+
+			if node, err := h.repo.GetNode(nodeID); err == nil {
+				h.EnrichNode(node)
+				h.EmitNodeUpdate(node)
+			}
+			if msg.Type == "status" {
+				h.EmitStatsUpdate()
+			}
+
+		case "progress":
+			nodeID := msg.NodeID
+			if nodeID == "" {
+				nodeID = registeredNodeID
+			}
+			if nodeID == "" || msg.JobID <= 0 {
+				continue
+			}
+			prevJob, _ := h.repo.GetJob(msg.JobID)
+			job, err := h.repo.UpdateJobProgress(msg.JobID, nodeID, msg.JobStatus, msg.ProgressPercent, msg.FPS, msg.ETASec, msg.EncoderUsed)
+			if err != nil || job == nil {
+				continue
+			}
+			_ = h.repo.UpdateNodeHeartbeat(nodeID, protocol.NodeStatusOnline, "")
+
+			statusChanged := prevJob == nil || prevJob.Status != job.Status
+			if statusChanged || h.shouldEmitProgress(job.ID) {
+				h.EmitJobUpdate(job)
+				h.EmitStatsUpdate()
+			}
+		}
+	}
+}
+
+func (h *Hub) HandleUIWS(w http.ResponseWriter, r *http.Request) {
+	conn, err := wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+
+	client := &wsClient[protocol.UIWSMessage]{
+		conn: conn,
+		send: make(chan protocol.UIWSMessage, 64),
+	}
+
+	h.mu.Lock()
+	h.uiConns[client] = struct{}{}
+	h.mu.Unlock()
+
+	defer func() {
+		h.mu.Lock()
+		delete(h.uiConns, client)
+		h.mu.Unlock()
+		close(client.send)
+		conn.Close()
+	}()
+
+	go writePump(client)
+
+	// Push initial snapshot
+	h.sendSnapshot(client)
+
+	// Drain incoming frames (ping/close detection)
+	for {
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+	}
+}
+
+func (h *Hub) sendSnapshot(client *wsClient[protocol.UIWSMessage]) {
+	activeJobs, _ := h.repo.ListActiveJobs()
+	nodes, _ := h.repo.ListNodes()
+	for i := range nodes {
+		h.EnrichNode(&nodes[i])
+	}
+	stats, _ := h.repo.GetDashboardStats()
+	var pendingPairs []protocol.PendingPair
+	if h.pairing != nil {
+		pendingPairs = h.pairing.ListPending()
+	}
+	h.sendToUI(client, protocol.UIWSMessage{
+		Type:         "snapshot",
+		ActiveJobs:   activeJobs,
+		Nodes:        nodes,
+		Stats:        stats,
+		PendingPairs: pendingPairs,
+	})
+}
+
+func (h *Hub) EnrichNode(node *protocol.Node) {
+	if node == nil {
+		return
+	}
+	h.mu.RLock()
+	slots, ok := h.nodeSlots[node.ID]
+	h.mu.RUnlock()
+	if ok {
+		node.ActiveGPU = slots[0]
+		node.ActiveCPU = slots[1]
+	}
+}
+
+func (h *Hub) PushNodeConfig(node *protocol.Node) {
+	if node == nil {
+		return
+	}
+	h.mu.RLock()
+	client := h.nodeConns[node.ID]
+	h.mu.RUnlock()
+	if client == nil {
+		return
+	}
+	h.sendToNode(client, protocol.NodeWSMessage{
+		Type: "config_update",
+		Config: &protocol.NodeConfigUpdate{
+			Capabilities:  node.Capabilities,
+			CourtesyRules: node.CourtesyRules,
+			PathMappings:  node.PathMappings,
+		},
+	})
+}
+
+func (h *Hub) SendJobCancel(nodeID string, jobID int64) {
+	if nodeID == "" {
+		return
+	}
+	h.mu.RLock()
+	client := h.nodeConns[nodeID]
+	h.mu.RUnlock()
+	if client == nil {
+		return
+	}
+	h.sendToNode(client, protocol.NodeWSMessage{
+		Type:  "job_cancel",
+		JobID: jobID,
+	})
+}
+
+func (h *Hub) EmitJobUpdate(job *protocol.Job) {
+	if job == nil {
+		return
+	}
+	h.broadcastUI(protocol.UIWSMessage{
+		Type: "job_update",
+		Job:  job,
+	})
+}
+
+func (h *Hub) EmitNodeUpdate(node *protocol.Node) {
+	if node == nil {
+		return
+	}
+	h.EnrichNode(node)
+	h.broadcastUI(protocol.UIWSMessage{
+		Type: "node_update",
+		Node: node,
+	})
+}
+
+func (h *Hub) EmitNodeDeleted(nodeID string) {
+	h.broadcastUI(protocol.UIWSMessage{
+		Type:   "node_deleted",
+		NodeID: nodeID,
+	})
+}
+
+func (h *Hub) EmitJobDeleted(jobID int64) {
+	h.broadcastUI(protocol.UIWSMessage{
+		Type:  "job_deleted",
+		JobID: jobID,
+	})
+}
+
+func (h *Hub) EmitScanStatus(ev protocol.ScanStatusEvent) {
+	h.broadcastUI(protocol.UIWSMessage{
+		Type:       "scan_status",
+		ScanStatus: &ev,
+	})
+}
+
+func (h *Hub) EmitStatsUpdate() {
+	stats, err := h.repo.GetDashboardStats()
+	if err != nil {
+		return
+	}
+	h.broadcastUI(protocol.UIWSMessage{
+		Type:  "stats_update",
+		Stats: stats,
+	})
+}
+
+func (h *Hub) EmitPairRequest(pair protocol.PendingPair) {
+	h.broadcastUI(protocol.UIWSMessage{
+		Type: "pair_request",
+		Pair: &pair,
+	})
+}
+
+func (h *Hub) EmitPairResolved(pairID string) {
+	h.broadcastUI(protocol.UIWSMessage{
+		Type:   "pair_resolved",
+		PairID: pairID,
+	})
+}
+
+func (h *Hub) shouldEmitProgress(jobID int64) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := time.Now()
+	if last, ok := h.lastProgress[jobID]; ok && now.Sub(last) < 400*time.Millisecond {
+		return false
+	}
+	h.lastProgress[jobID] = now
+	return true
+}
+
+func (h *Hub) broadcastUI(msg protocol.UIWSMessage) {
+	h.mu.RLock()
+	clients := make([]*wsClient[protocol.UIWSMessage], 0, len(h.uiConns))
+	for c := range h.uiConns {
+		clients = append(clients, c)
+	}
+	h.mu.RUnlock()
+
+	for _, c := range clients {
+		h.sendToUI(c, msg)
+	}
+}
+
+func (h *Hub) sendToUI(c *wsClient[protocol.UIWSMessage], msg protocol.UIWSMessage) {
+	select {
+	case c.send <- msg:
+	default:
+	}
+}
+
+func (h *Hub) sendToNode(c *wsClient[protocol.NodeWSMessage], msg protocol.NodeWSMessage) {
+	select {
+	case c.send <- msg:
+	default:
+	}
+}
+
+func writePump[T any](c *wsClient[T]) {
+	for msg := range c.send {
+		_ = c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		data, err := json.Marshal(msg)
+		if err != nil {
+			continue
+		}
+		if err := c.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+			return
+		}
+	}
+}

@@ -1,0 +1,291 @@
+package protocol
+
+import "time"
+
+// OutputMode defines how the controller commits finished transcodes.
+type OutputMode string
+
+const (
+	OutputModeOverwrite OutputMode = "overwrite"
+	OutputModeMirror    OutputMode = "mirror"
+	OutputModeArchive   OutputMode = "archive"
+)
+
+// QualityTier defines encoder quality presets.
+type QualityTier string
+
+const (
+	QualityHighFidelity QualityTier = "high_fidelity"
+	QualityBalanced     QualityTier = "balanced"
+	QualityCompact      QualityTier = "compact"
+)
+
+// JobStatus represents the lifecycle state of a transcode job.
+type JobStatus string
+
+const (
+	JobStatusPending      JobStatus = "pending"
+	JobStatusAssigned     JobStatus = "assigned"
+	JobStatusTransferring JobStatus = "transferring"
+	JobStatusEncoding     JobStatus = "encoding"
+	JobStatusVerifying    JobStatus = "verifying"
+	JobStatusCompleted    JobStatus = "completed"
+	JobStatusSkipped      JobStatus = "skipped"
+	JobStatusFailed       JobStatus = "failed"
+)
+
+// NodeStatus represents the connection and courtesy state of a worker node.
+type NodeStatus string
+
+const (
+	NodeStatusOnline        NodeStatus = "online"
+	NodeStatusPausedCourtesy NodeStatus = "paused_courtesy"
+	NodeStatusOffline       NodeStatus = "offline"
+)
+
+// Capabilities describes detected encoders and configured concurrency limits.
+type Capabilities struct {
+	NVENC            bool `json:"nvenc"`
+	QSV              bool `json:"qsv"`
+	CPU              bool `json:"cpu"`
+	MaxConcurrentGPU int  `json:"max_concurrent_gpu"`
+	MaxConcurrentCPU int  `json:"max_concurrent_cpu"`
+}
+
+// CourtesyRules governs automatic encoding pauses on desktop nodes.
+type CourtesyRules struct {
+	ScheduleEnabled     bool     `json:"schedule_enabled"`
+	StartHour           int      `json:"start_hour"`
+	EndHour             int      `json:"end_hour"`
+	PauseOnProcesses    []string `json:"pause_on_processes"`
+	PauseWhenFullscreen bool     `json:"pause_when_fullscreen"`
+}
+
+// PathMapping maps a controller library path prefix to a node-local mount prefix.
+type PathMapping struct {
+	ControllerPrefix string `json:"controller_prefix"`
+	NodePrefix       string `json:"node_prefix"`
+}
+
+// SubtitleStream describes a retained subtitle stream and its codec.
+type SubtitleStream struct {
+	Index    int    `json:"index"`
+	Codec    string `json:"codec"`
+	Language string `json:"language"`
+	Forced   bool   `json:"forced"`
+}
+
+// StreamMap holds the selected streams and source color metadata for FFmpeg.
+type StreamMap struct {
+	VideoIndex     int              `json:"video_index"`
+	VideoCodec     string           `json:"video_codec"`
+	PixFmt         string           `json:"pix_fmt"`
+	Is10Bit        bool             `json:"is_10bit"`
+	ColorPrimaries string           `json:"color_primaries,omitempty"`
+	ColorTRC       string           `json:"color_trc,omitempty"`
+	ColorSpace     string           `json:"color_space,omitempty"`
+	ColorRange     string           `json:"color_range,omitempty"`
+	AudioIndices   []int            `json:"audio_indices"`
+	Subtitles      []SubtitleStream `json:"subtitles"`
+}
+
+// Library represents a watched media directory and its transcode policy.
+type Library struct {
+	ID                 int64       `json:"id"`
+	Name               string      `json:"name"`
+	SourcePath         string      `json:"source_path"`
+	OutputMode         OutputMode  `json:"output_mode"`
+	DestinationPath    string      `json:"destination_path"`
+	ArchivePath        string      `json:"archive_path"`
+	SkipIfAlreadyHEVC  bool        `json:"skip_if_already_hevc"`
+	MinBitrateKbps     int         `json:"min_bitrate_kbps"`
+	MinSavingsPercent  float64     `json:"min_savings_percent"`
+	QualityTier        QualityTier `json:"quality_tier"`
+	KeepLanguages      []string    `json:"keep_languages"`
+	KeepDefaultAudio   bool        `json:"keep_default_audio"`
+	KeepForcedSubs     bool        `json:"keep_forced_subs"`
+	ExtraFFmpegArgs    string      `json:"extra_ffmpeg_args"`
+	Enabled            bool        `json:"enabled"`
+	CreatedAt          time.Time   `json:"created_at"`
+	UpdatedAt          time.Time   `json:"updated_at"`
+}
+
+// Job represents a single media file transcode record.
+type Job struct {
+	ID                 int64     `json:"id"`
+	LibraryID          int64     `json:"library_id"`
+	LibraryName        string    `json:"library_name,omitempty"`
+	RelativePath       string    `json:"relative_path"`
+	OutputRelativePath string    `json:"output_relative_path"`
+	SourceSizeBytes    int64     `json:"source_size_bytes"`
+	SourceMtime        int64     `json:"source_mtime"`
+	OutputMtime        int64     `json:"output_mtime"`
+	SourceCodec        string    `json:"source_codec"`
+	SourceBitrateKbps  int       `json:"source_bitrate_kbps"`
+	DurationSec        float64   `json:"duration_sec"`
+	StreamMap          StreamMap `json:"stream_map"`
+	Status             JobStatus `json:"status"`
+	SkipReason         string    `json:"skip_reason"`
+	ForceEncode        bool      `json:"force_encode"`
+	AssignedNodeID     string    `json:"assigned_node_id"`
+	AssignedNodeName   string    `json:"assigned_node_name,omitempty"`
+	OutputSizeBytes    int64     `json:"output_size_bytes"`
+	EncoderUsed        string    `json:"encoder_used"`
+	ProgressPercent    float64   `json:"progress_percent"`
+	FPS                float64   `json:"fps"`
+	ETASec             int       `json:"eta_sec"`
+	RetryCount         int       `json:"retry_count"`
+	ErrorMessage       string    `json:"error_message"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+	CompletedAt        *time.Time `json:"completed_at,omitempty"`
+}
+
+// Node represents a connected or historical worker node.
+type Node struct {
+	ID            string        `json:"id"`
+	Name          string        `json:"name"`
+	OS            string        `json:"os"`
+	Arch          string        `json:"arch"`
+	Capabilities  Capabilities  `json:"capabilities"`
+	CourtesyRules CourtesyRules `json:"courtesy_rules"`
+	PathMappings  []PathMapping `json:"path_mappings"`
+	Status        NodeStatus    `json:"status"`
+	PauseReason   string        `json:"pause_reason"`
+	LastHeartbeat time.Time     `json:"last_heartbeat"`
+	ActiveGPU     int           `json:"active_gpu,omitempty"`
+	ActiveCPU     int           `json:"active_cpu,omitempty"`
+	CreatedAt     time.Time     `json:"created_at"`
+	UpdatedAt     time.Time     `json:"updated_at"`
+}
+
+// ClaimRequest is sent by a worker node requesting the next pending job.
+type ClaimRequest struct {
+	Encoder string `json:"encoder"`
+}
+
+// ClaimResponse returns the claimed job and the library encoding settings needed to process it.
+type ClaimResponse struct {
+	Job               Job         `json:"job"`
+	SourceFullPath    string      `json:"source_full_path"`
+	QualityTier       QualityTier `json:"quality_tier"`
+	MinSavingsPercent float64     `json:"min_savings_percent"`
+	ExtraFFmpegArgs   string      `json:"extra_ffmpeg_args"`
+}
+
+// SkipReport is sent by a worker node when post-encode verification skips committing.
+type SkipReport struct {
+	Reason string `json:"reason"`
+}
+
+// FailReport is sent by a worker node when a job fails.
+type FailReport struct {
+	Error string `json:"error"`
+}
+
+// NodeConfigUpdate pushes authoritative configuration from Controller to Node.
+type NodeConfigUpdate struct {
+	Capabilities  Capabilities  `json:"capabilities"`
+	CourtesyRules CourtesyRules `json:"courtesy_rules"`
+	PathMappings  []PathMapping `json:"path_mappings"`
+}
+
+// NodeWSMessage is the envelope exchanged on /ws/node.
+type NodeWSMessage struct {
+	Type            string            `json:"type"` // register, heartbeat, progress, status, config_update, job_cancel
+	NodeID          string            `json:"node_id,omitempty"`
+	Name            string            `json:"name,omitempty"`
+	OS              string            `json:"os,omitempty"`
+	Arch            string            `json:"arch,omitempty"`
+	Capabilities    *Capabilities     `json:"capabilities,omitempty"`
+	Status          NodeStatus        `json:"status,omitempty"`
+	PauseReason     string            `json:"pause_reason,omitempty"`
+	ActiveGPU       int               `json:"active_gpu,omitempty"`
+	ActiveCPU       int               `json:"active_cpu,omitempty"`
+	JobID           int64             `json:"job_id,omitempty"`
+	JobStatus       JobStatus         `json:"job_status,omitempty"`
+	ProgressPercent float64           `json:"progress_percent,omitempty"`
+	FPS             float64           `json:"fps,omitempty"`
+	ETASec          int               `json:"eta_sec,omitempty"`
+	EncoderUsed     string            `json:"encoder_used,omitempty"`
+	Config          *NodeConfigUpdate `json:"config,omitempty"`
+}
+
+// DashboardStats summarizes overall cluster progress and queue distribution.
+type DashboardStats struct {
+	TotalSourceBytesCompleted int64   `json:"total_source_bytes_completed"`
+	TotalOutputBytesCompleted int64   `json:"total_output_bytes_completed"`
+	TotalSavedBytes           int64   `json:"total_saved_bytes"`
+	OverallSavingsPercent     float64 `json:"overall_savings_percent"`
+	PendingCount              int     `json:"pending_count"`
+	ActiveCount               int     `json:"active_count"`
+	CompletedCount            int     `json:"completed_count"`
+	SkippedCount              int     `json:"skipped_count"`
+	FailedCount               int     `json:"failed_count"`
+	TotalJobs                 int     `json:"total_jobs"`
+	AggregateFPS              float64 `json:"aggregate_fps"`
+	OnlineNodes               int     `json:"online_nodes"`
+	PausedNodes               int     `json:"paused_nodes"`
+	OfflineNodes              int     `json:"offline_nodes"`
+}
+
+// ScanStatusEvent informs UI clients about ongoing library scans.
+type ScanStatusEvent struct {
+	LibraryID   int64  `json:"library_id"`
+	LibraryName string `json:"library_name"`
+	Scanning    bool   `json:"scanning"`
+	Scanned     int    `json:"scanned"`
+	Queued      int    `json:"queued"`
+	Skipped     int    `json:"skipped"`
+	Error       string `json:"error,omitempty"`
+}
+
+// PairRequest is sent by an unauthenticated worker node requesting cluster approval.
+type PairRequest struct {
+	NodeID       string       `json:"node_id"`
+	Name         string       `json:"name"`
+	OS           string       `json:"os"`
+	Arch         string       `json:"arch"`
+	Capabilities Capabilities `json:"capabilities"`
+}
+
+// PairResponse returns the pending pairing ID and human verification code.
+type PairResponse struct {
+	PairID string `json:"pair_id"`
+	Code   string `json:"code"`
+}
+
+// PairStatusResponse is polled by a node waiting for approval in the Web UI.
+type PairStatusResponse struct {
+	Status string `json:"status"` // pending, approved, rejected, expired
+	APIKey string `json:"api_key,omitempty"`
+}
+
+// PendingPair represents an awaiting node pairing request displayed in the Web UI.
+type PendingPair struct {
+	ID           string       `json:"id"`
+	NodeID       string       `json:"node_id"`
+	Name         string       `json:"name"`
+	OS           string       `json:"os"`
+	Arch         string       `json:"arch"`
+	Capabilities Capabilities `json:"capabilities"`
+	Code         string       `json:"code"`
+	RemoteAddr   string       `json:"remote_addr"`
+	CreatedAt    time.Time    `json:"created_at"`
+}
+
+// UIWSMessage is broadcast to connected browser clients on /ws/ui.
+type UIWSMessage struct {
+	Type         string           `json:"type"` // snapshot, job_update, node_update, stats_update, scan_status, pair_request, pair_resolved
+	Job          *Job             `json:"job,omitempty"`
+	JobID        int64            `json:"job_id,omitempty"`
+	Node         *Node            `json:"node,omitempty"`
+	NodeID       string           `json:"node_id,omitempty"`
+	Stats        *DashboardStats  `json:"stats,omitempty"`
+	ScanStatus   *ScanStatusEvent `json:"scan_status,omitempty"`
+	ActiveJobs   []Job            `json:"active_jobs,omitempty"`
+	Nodes        []Node           `json:"nodes,omitempty"`
+	PendingPairs []PendingPair    `json:"pending_pairs,omitempty"`
+	Pair         *PendingPair     `json:"pair,omitempty"`
+	PairID       string           `json:"pair_id,omitempty"`
+}

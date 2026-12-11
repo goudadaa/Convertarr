@@ -1,0 +1,940 @@
+package database
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"convertarr/internal/protocol"
+)
+
+var (
+	ErrNotFound     = errors.New("record not found")
+	ErrNoPendingJob = errors.New("no pending jobs available")
+)
+
+type Repository struct {
+	db *sql.DB
+}
+
+func NewRepository(db *sql.DB) *Repository {
+	return &Repository{db: db}
+}
+
+// --- Settings ---
+
+func (r *Repository) GetSetting(key string) (string, error) {
+	var val string
+	err := r.db.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return val, err
+}
+
+func (r *Repository) SetSetting(key, value string) error {
+	_, err := r.db.Exec(
+		`INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		key, value,
+	)
+	return err
+}
+
+func (r *Repository) GetOrCreateAPIKey() (string, bool, error) {
+	val, err := r.GetSetting("api_key")
+	if err == nil && val != "" {
+		return val, false, nil
+	}
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return "", false, err
+	}
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", false, err
+	}
+	key := "conv_" + hex.EncodeToString(buf)
+	if err := r.SetSetting("api_key", key); err != nil {
+		return "", false, err
+	}
+	return key, true, nil
+}
+
+// --- Libraries ---
+
+func (r *Repository) CreateLibrary(lib *protocol.Library) error {
+	now := time.Now().UTC()
+	normalizeLibraryDefaults(lib)
+	langsJSON, err := json.Marshal(lib.KeepLanguages)
+	if err != nil {
+		return err
+	}
+
+	res, err := r.db.Exec(`
+		INSERT INTO libraries (
+			name, source_path, output_mode, destination_path, archive_path,
+			skip_if_already_hevc, min_bitrate_kbps, min_savings_percent, quality_tier,
+			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
+		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinSavingsPercent, string(lib.QualityTier),
+		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs), lib.ExtraFFmpegArgs, boolToInt(lib.Enabled),
+		now, now,
+	)
+	if err != nil {
+		return err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	lib.ID = id
+	lib.CreatedAt = now
+	lib.UpdatedAt = now
+	return nil
+}
+
+func (r *Repository) UpdateLibrary(lib *protocol.Library) error {
+	now := time.Now().UTC()
+	normalizeLibraryDefaults(lib)
+	langsJSON, err := json.Marshal(lib.KeepLanguages)
+	if err != nil {
+		return err
+	}
+
+	res, err := r.db.Exec(`
+		UPDATE libraries SET
+			name = ?, source_path = ?, output_mode = ?, destination_path = ?, archive_path = ?,
+			skip_if_already_hevc = ?, min_bitrate_kbps = ?, min_savings_percent = ?, quality_tier = ?,
+			keep_languages = ?, keep_default_audio = ?, keep_forced_subs = ?, extra_ffmpeg_args = ?,
+			enabled = ?, updated_at = ?
+		WHERE id = ?`,
+		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
+		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinSavingsPercent, string(lib.QualityTier),
+		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs), lib.ExtraFFmpegArgs,
+		boolToInt(lib.Enabled), now, lib.ID,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	lib.UpdatedAt = now
+	return nil
+}
+
+func (r *Repository) DeleteLibrary(id int64) error {
+	res, err := r.db.Exec(`DELETE FROM libraries WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) GetLibrary(id int64) (*protocol.Library, error) {
+	row := r.db.QueryRow(`
+		SELECT id, name, source_path, output_mode, destination_path, archive_path,
+			skip_if_already_hevc, min_bitrate_kbps, min_savings_percent, quality_tier,
+			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
+			created_at, updated_at
+		FROM libraries WHERE id = ?`, id)
+	lib, err := scanLibrary(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return lib, err
+}
+
+func (r *Repository) ListLibraries() ([]protocol.Library, error) {
+	rows, err := r.db.Query(`
+		SELECT id, name, source_path, output_mode, destination_path, archive_path,
+			skip_if_already_hevc, min_bitrate_kbps, min_savings_percent, quality_tier,
+			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
+			created_at, updated_at
+		FROM libraries ORDER BY id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var libs []protocol.Library
+	for rows.Next() {
+		lib, err := scanLibrary(rows)
+		if err != nil {
+			return nil, err
+		}
+		libs = append(libs, *lib)
+	}
+	if libs == nil {
+		libs = []protocol.Library{}
+	}
+	return libs, rows.Err()
+}
+
+func normalizeLibraryDefaults(lib *protocol.Library) {
+	if lib.OutputMode == "" {
+		lib.OutputMode = protocol.OutputModeOverwrite
+	}
+	if lib.QualityTier == "" {
+		lib.QualityTier = protocol.QualityBalanced
+	}
+	if lib.MinSavingsPercent < 0 {
+		lib.MinSavingsPercent = 0
+	}
+	if lib.KeepLanguages == nil {
+		lib.KeepLanguages = []string{"eng", "und"}
+	}
+}
+
+// --- Nodes ---
+
+// UpsertNodeRegistration registers or reconnects a worker node.
+// Existing user-edited concurrency limits, courtesy rules, and path mappings are preserved,
+// while detected hardware flags (NVENC, QSV, CPU), OS/arch, name, and heartbeat are updated.
+func (r *Repository) UpsertNodeRegistration(id, name, osName, arch string, detected protocol.Capabilities) (*protocol.Node, error) {
+	now := time.Now().UTC()
+	existing, err := r.GetNode(id)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+
+	if existing == nil {
+		caps := detected
+		if caps.MaxConcurrentGPU == 0 && caps.MaxConcurrentCPU == 0 {
+			if caps.NVENC || caps.QSV {
+				caps.MaxConcurrentGPU = 1
+				caps.MaxConcurrentCPU = 0
+			} else {
+				caps.MaxConcurrentGPU = 0
+				caps.MaxConcurrentCPU = 1
+			}
+		}
+		rules := protocol.CourtesyRules{
+			ScheduleEnabled:     false,
+			StartHour:           22,
+			EndHour:             7,
+			PauseOnProcesses:    []string{},
+			PauseWhenFullscreen: false,
+		}
+		mappings := []protocol.PathMapping{}
+
+		capsJSON, _ := json.Marshal(caps)
+		rulesJSON, _ := json.Marshal(rules)
+		mapJSON, _ := json.Marshal(mappings)
+
+		_, err = r.db.Exec(`
+			INSERT INTO nodes (
+				id, name, os, arch, capabilities_json, courtesy_rules_json, path_mappings_json,
+				status, pause_reason, last_heartbeat, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?)`,
+			id, name, osName, arch, string(capsJSON), string(rulesJSON), string(mapJSON),
+			string(protocol.NodeStatusOnline), now, now, now,
+		)
+		if err != nil {
+			return nil, err
+		}
+		return r.GetNode(id)
+	}
+
+	// Update detected hardware flags without clobbering user concurrency settings.
+	caps := existing.Capabilities
+	caps.NVENC = detected.NVENC
+	caps.QSV = detected.QSV
+	caps.CPU = detected.CPU
+	capsJSON, _ := json.Marshal(caps)
+
+	_, err = r.db.Exec(`
+		UPDATE nodes SET
+			name = ?, os = ?, arch = ?, capabilities_json = ?,
+			status = ?, pause_reason = '', last_heartbeat = ?, updated_at = ?
+		WHERE id = ?`,
+		name, osName, arch, string(capsJSON),
+		string(protocol.NodeStatusOnline), now, now, id,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetNode(id)
+}
+
+func (r *Repository) UpdateNodeConfig(id string, caps protocol.Capabilities, rules protocol.CourtesyRules, mappings []protocol.PathMapping) (*protocol.Node, error) {
+	existing, err := r.GetNode(id)
+	if err != nil {
+		return nil, err
+	}
+
+	// Preserve detected encoder availability flags; apply concurrency limits from edit.
+	mergedCaps := existing.Capabilities
+	mergedCaps.MaxConcurrentGPU = max(0, caps.MaxConcurrentGPU)
+	mergedCaps.MaxConcurrentCPU = max(0, caps.MaxConcurrentCPU)
+
+	if rules.PauseOnProcesses == nil {
+		rules.PauseOnProcesses = []string{}
+	}
+	if mappings == nil {
+		mappings = []protocol.PathMapping{}
+	}
+
+	capsJSON, _ := json.Marshal(mergedCaps)
+	rulesJSON, _ := json.Marshal(rules)
+	mapJSON, _ := json.Marshal(mappings)
+	now := time.Now().UTC()
+
+	_, err = r.db.Exec(`
+		UPDATE nodes SET
+			capabilities_json = ?, courtesy_rules_json = ?, path_mappings_json = ?, updated_at = ?
+		WHERE id = ?`,
+		string(capsJSON), string(rulesJSON), string(mapJSON), now, id,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetNode(id)
+}
+
+func (r *Repository) UpdateNodeHeartbeat(id string, status protocol.NodeStatus, pauseReason string) error {
+	if status == "" {
+		status = protocol.NodeStatusOnline
+	}
+	now := time.Now().UTC()
+	res, err := r.db.Exec(`
+		UPDATE nodes SET status = ?, pause_reason = ?, last_heartbeat = ?, updated_at = ?
+		WHERE id = ?`,
+		string(status), pauseReason, now, now, id,
+	)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) DeleteNode(id string) error {
+	res, err := r.db.Exec(`DELETE FROM nodes WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) GetNode(id string) (*protocol.Node, error) {
+	row := r.db.QueryRow(`
+		SELECT id, name, os, arch, capabilities_json, courtesy_rules_json, path_mappings_json,
+			status, pause_reason, last_heartbeat, created_at, updated_at
+		FROM nodes WHERE id = ?`, id)
+	node, err := scanNode(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return node, err
+}
+
+func (r *Repository) ListNodes() ([]protocol.Node, error) {
+	rows, err := r.db.Query(`
+		SELECT id, name, os, arch, capabilities_json, courtesy_rules_json, path_mappings_json,
+			status, pause_reason, last_heartbeat, created_at, updated_at
+		FROM nodes ORDER BY name ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var nodes []protocol.Node
+	for rows.Next() {
+		n, err := scanNode(rows)
+		if err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, *n)
+	}
+	if nodes == nil {
+		nodes = []protocol.Node{}
+	}
+	return nodes, rows.Err()
+}
+
+// --- Jobs ---
+
+type JobFilter struct {
+	Status    string
+	LibraryID int64
+	Search    string
+	Limit     int
+	Offset    int
+}
+
+func (r *Repository) GetJobByLibraryAndPath(libraryID int64, relPath string) (*protocol.Job, error) {
+	row := r.db.QueryRow(jobSelectSQL+` WHERE j.library_id = ? AND j.relative_path = ?`, libraryID, relPath)
+	job, err := scanJob(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return job, err
+}
+
+// GetJobByOutputPath checks if a scanned file matches an already-committed output file
+// (e.g. an .mkv produced from a previous .mp4 in overwrite/archive mode).
+func (r *Repository) GetJobByOutputPath(libraryID int64, outputRelPath string) (*protocol.Job, error) {
+	row := r.db.QueryRow(jobSelectSQL+` WHERE j.library_id = ? AND j.output_relative_path = ? AND j.status = 'completed'`, libraryID, outputRelPath)
+	job, err := scanJob(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return job, err
+}
+
+func (r *Repository) UpsertScannedJob(job *protocol.Job) (*protocol.Job, error) {
+	now := time.Now().UTC()
+	smJSON, err := json.Marshal(job.StreamMap)
+	if err != nil {
+		return nil, err
+	}
+
+	_, err = r.db.Exec(`
+		INSERT INTO jobs (
+			library_id, relative_path, output_relative_path, source_size_bytes, source_mtime,
+			source_codec, source_bitrate_kbps, duration_sec, stream_map_json,
+			status, skip_reason, force_encode, assigned_node_id, output_size_bytes,
+			encoder_used, progress_percent, fps, eta_sec, retry_count, error_message,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, '', 0, 0, 0, 0, '', ?, ?)
+		ON CONFLICT(library_id, relative_path) DO UPDATE SET
+			output_relative_path = excluded.output_relative_path,
+			source_size_bytes = excluded.source_size_bytes,
+			source_mtime = excluded.source_mtime,
+			source_codec = excluded.source_codec,
+			source_bitrate_kbps = excluded.source_bitrate_kbps,
+			duration_sec = excluded.duration_sec,
+			stream_map_json = excluded.stream_map_json,
+			status = excluded.status,
+			skip_reason = excluded.skip_reason,
+			assigned_node_id = '',
+			output_size_bytes = 0,
+			encoder_used = '',
+			progress_percent = 0,
+			fps = 0,
+			eta_sec = 0,
+			retry_count = 0,
+			error_message = '',
+			completed_at = NULL,
+			updated_at = excluded.updated_at`,
+		job.LibraryID, job.RelativePath, job.OutputRelativePath, job.SourceSizeBytes, job.SourceMtime,
+		job.SourceCodec, job.SourceBitrateKbps, job.DurationSec, string(smJSON),
+		string(job.Status), job.SkipReason, boolToInt(job.ForceEncode), now, now,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetJobByLibraryAndPath(job.LibraryID, job.RelativePath)
+}
+
+func (r *Repository) GetJob(id int64) (*protocol.Job, error) {
+	row := r.db.QueryRow(jobSelectSQL+` WHERE j.id = ?`, id)
+	job, err := scanJob(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return job, err
+}
+
+func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
+	where := []string{"1=1"}
+	var args []any
+
+	if filter.Status != "" && filter.Status != "all" {
+		if filter.Status == "active" {
+			where = append(where, `j.status IN ('assigned','transferring','encoding','verifying')`)
+		} else {
+			where = append(where, `j.status = ?`)
+			args = append(args, filter.Status)
+		}
+	}
+	if filter.LibraryID > 0 {
+		where = append(where, `j.library_id = ?`)
+		args = append(args, filter.LibraryID)
+	}
+	if s := strings.TrimSpace(filter.Search); s != "" {
+		where = append(where, `(LOWER(j.relative_path) LIKE ? OR LOWER(COALESCE(j.error_message,'')) LIKE ? OR LOWER(COALESCE(j.skip_reason,'')) LIKE ?)`)
+		pat := "%" + strings.ToLower(s) + "%"
+		args = append(args, pat, pat, pat)
+	}
+
+	whereClause := strings.Join(where, " AND ")
+
+	var total int
+	if err := r.db.QueryRow(`SELECT COUNT(*) FROM jobs j WHERE `+whereClause, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	limit := filter.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	offset := max(0, filter.Offset)
+
+	query := jobSelectSQL + ` WHERE ` + whereClause + ` ORDER BY
+		CASE j.status
+			WHEN 'encoding' THEN 0
+			WHEN 'transferring' THEN 1
+			WHEN 'verifying' THEN 2
+			WHEN 'assigned' THEN 3
+			WHEN 'pending' THEN 4
+			WHEN 'failed' THEN 5
+			WHEN 'completed' THEN 6
+			ELSE 7
+		END,
+		j.updated_at DESC, j.id DESC
+		LIMIT ? OFFSET ?`
+	queryArgs := append(append([]any{}, args...), limit, offset)
+
+	rows, err := r.db.Query(query, queryArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+
+	var jobs []protocol.Job
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		jobs = append(jobs, *j)
+	}
+	if jobs == nil {
+		jobs = []protocol.Job{}
+	}
+	return jobs, total, rows.Err()
+}
+
+func (r *Repository) ListActiveJobs() ([]protocol.Job, error) {
+	rows, err := r.db.Query(jobSelectSQL + ` WHERE j.status IN ('assigned','transferring','encoding','verifying') ORDER BY j.updated_at DESC, j.id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var jobs []protocol.Job
+	for rows.Next() {
+		j, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, *j)
+	}
+	if jobs == nil {
+		jobs = []protocol.Job{}
+	}
+	return jobs, rows.Err()
+}
+
+// ClaimNextPendingJob atomically claims the oldest pending job in an enabled library (FIFO).
+func (r *Repository) ClaimNextPendingJob(nodeID, encoder string) (*protocol.Job, *protocol.Library, error) {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+
+	var jobID int64
+	err = tx.QueryRow(`
+		SELECT j.id
+		FROM jobs j
+		JOIN libraries l ON l.id = j.library_id
+		WHERE j.status = 'pending' AND l.enabled = 1
+		ORDER BY j.created_at ASC, j.id ASC
+		LIMIT 1`).Scan(&jobID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrNoPendingJob
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	now := time.Now().UTC()
+	res, err := tx.Exec(`
+		UPDATE jobs
+		SET status = 'assigned', assigned_node_id = ?, encoder_used = ?,
+			progress_percent = 0, fps = 0, eta_sec = 0, error_message = '', updated_at = ?
+		WHERE id = ? AND status = 'pending'`,
+		nodeID, encoder, now, jobID,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, nil, ErrNoPendingJob
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, err
+	}
+
+	job, err := r.GetJob(jobID)
+	if err != nil {
+		return nil, nil, err
+	}
+	lib, err := r.GetLibrary(job.LibraryID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return job, lib, nil
+}
+
+func (r *Repository) UpdateJobProgress(jobID int64, nodeID string, status protocol.JobStatus, pct, fps float64, etaSec int, encoder string) (*protocol.Job, error) {
+	now := time.Now().UTC()
+	if status == "" {
+		status = protocol.JobStatusEncoding
+	}
+	_, err := r.db.Exec(`
+		UPDATE jobs
+		SET status = ?, progress_percent = ?, fps = ?, eta_sec = ?,
+			encoder_used = CASE WHEN ? != '' THEN ? ELSE encoder_used END,
+			updated_at = ?
+		WHERE id = ? AND assigned_node_id = ? AND status IN ('assigned','transferring','encoding','verifying')`,
+		string(status), pct, fps, etaSec, encoder, encoder, now, jobID, nodeID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetJob(jobID)
+}
+
+func (r *Repository) CompleteJob(jobID int64, outputSizeBytes int64, outputRelPath string, outputMtime int64, encoder string) (*protocol.Job, error) {
+	now := time.Now().UTC()
+	_, err := r.db.Exec(`
+		UPDATE jobs
+		SET status = 'completed', output_size_bytes = ?, output_relative_path = ?,
+			output_mtime = ?, encoder_used = CASE WHEN ? != '' THEN ? ELSE encoder_used END,
+			progress_percent = 100, eta_sec = 0, error_message = '',
+			completed_at = ?, updated_at = ?
+		WHERE id = ?`,
+		outputSizeBytes, outputRelPath, outputMtime, encoder, encoder, now, now, jobID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetJob(jobID)
+}
+
+func (r *Repository) SkipJob(jobID int64, reason string) (*protocol.Job, error) {
+	now := time.Now().UTC()
+	_, err := r.db.Exec(`
+		UPDATE jobs
+		SET status = 'skipped', skip_reason = ?, assigned_node_id = '',
+			progress_percent = 0, fps = 0, eta_sec = 0, updated_at = ?
+		WHERE id = ?`,
+		reason, now, jobID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetJob(jobID)
+}
+
+func (r *Repository) FailJob(jobID int64, errMsg string) (*protocol.Job, error) {
+	now := time.Now().UTC()
+	_, err := r.db.Exec(`
+		UPDATE jobs
+		SET status = 'failed', error_message = ?, assigned_node_id = '',
+			progress_percent = 0, fps = 0, eta_sec = 0, updated_at = ?
+		WHERE id = ?`,
+		errMsg, now, jobID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetJob(jobID)
+}
+
+func (r *Repository) RetryJob(jobID int64) (*protocol.Job, error) {
+	now := time.Now().UTC()
+	res, err := r.db.Exec(`
+		UPDATE jobs
+		SET status = 'pending', skip_reason = '', error_message = '',
+			assigned_node_id = '', progress_percent = 0, fps = 0, eta_sec = 0,
+			retry_count = 0, updated_at = ?
+		WHERE id = ?`,
+		now, jobID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	return r.GetJob(jobID)
+}
+
+func (r *Repository) OverrideSkipJob(jobID int64) (*protocol.Job, error) {
+	now := time.Now().UTC()
+	res, err := r.db.Exec(`
+		UPDATE jobs
+		SET status = 'pending', skip_reason = '', error_message = '',
+			force_encode = 1, assigned_node_id = '', progress_percent = 0, fps = 0, eta_sec = 0,
+			retry_count = 0, updated_at = ?
+		WHERE id = ?`,
+		now, jobID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return nil, ErrNotFound
+	}
+	return r.GetJob(jobID)
+}
+
+func (r *Repository) DeleteJob(jobID int64) error {
+	res, err := r.db.Exec(`DELETE FROM jobs WHERE id = ?`, jobID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RequeueStaleJobs marks nodes whose heartbeat is older than timeout as offline,
+// and requeues their active jobs back to pending (up to maxRetries before failing).
+func (r *Repository) RequeueStaleJobs(timeout time.Duration, maxRetries int) ([]string, []int64, error) {
+	cutoff := time.Now().UTC().Add(-timeout)
+	now := time.Now().UTC()
+
+	rows, err := r.db.Query(`SELECT id FROM nodes WHERE status != 'offline' AND last_heartbeat < ?`, cutoff)
+	if err != nil {
+		return nil, nil, err
+	}
+	var staleNodes []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		staleNodes = append(staleNodes, id)
+	}
+	rows.Close()
+
+	if len(staleNodes) == 0 {
+		return nil, nil, nil
+	}
+
+	var affectedJobs []int64
+	for _, nodeID := range staleNodes {
+		if _, err := r.db.Exec(`UPDATE nodes SET status = 'offline', pause_reason = '', updated_at = ? WHERE id = ?`, now, nodeID); err != nil {
+			return staleNodes, affectedJobs, err
+		}
+
+		jRows, err := r.db.Query(`
+			SELECT id, retry_count FROM jobs
+			WHERE assigned_node_id = ? AND status IN ('assigned','transferring','encoding','verifying')`,
+			nodeID,
+		)
+		if err != nil {
+			return staleNodes, affectedJobs, err
+		}
+		type jobRetry struct {
+			id      int64
+			retries int
+		}
+		var list []jobRetry
+		for jRows.Next() {
+			var jr jobRetry
+			if err := jRows.Scan(&jr.id, &jr.retries); err != nil {
+				jRows.Close()
+				return staleNodes, affectedJobs, err
+			}
+			list = append(list, jr)
+		}
+		jRows.Close()
+
+		for _, jr := range list {
+			affectedJobs = append(affectedJobs, jr.id)
+			if jr.retries+1 < maxRetries {
+				_, _ = r.db.Exec(`
+					UPDATE jobs
+					SET status = 'pending', assigned_node_id = '', progress_percent = 0, fps = 0, eta_sec = 0,
+						retry_count = retry_count + 1, error_message = 'Node disconnected; requeued', updated_at = ?
+					WHERE id = ?`, now, jr.id)
+			} else {
+				_, _ = r.db.Exec(`
+					UPDATE jobs
+					SET status = 'failed', assigned_node_id = '', progress_percent = 0, fps = 0, eta_sec = 0,
+						retry_count = retry_count + 1, error_message = 'Node disconnected repeatedly (max retries exceeded)', updated_at = ?
+					WHERE id = ?`, now, jr.id)
+			}
+		}
+	}
+
+	return staleNodes, affectedJobs, nil
+}
+
+func (r *Repository) GetDashboardStats() (*protocol.DashboardStats, error) {
+	var stats protocol.DashboardStats
+
+	err := r.db.QueryRow(`
+		SELECT
+			COALESCE(SUM(CASE WHEN status = 'completed' THEN source_size_bytes ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'completed' THEN output_size_bytes ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status IN ('assigned','transferring','encoding','verifying') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN status = 'encoding' THEN fps ELSE 0 END), 0)
+		FROM jobs`).Scan(
+		&stats.TotalSourceBytesCompleted,
+		&stats.TotalOutputBytesCompleted,
+		&stats.PendingCount,
+		&stats.ActiveCount,
+		&stats.CompletedCount,
+		&stats.SkippedCount,
+		&stats.FailedCount,
+		&stats.TotalJobs,
+		&stats.AggregateFPS,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	if stats.TotalSourceBytesCompleted > 0 {
+		stats.TotalSavedBytes = stats.TotalSourceBytesCompleted - stats.TotalOutputBytesCompleted
+		stats.OverallSavingsPercent = (float64(stats.TotalSavedBytes) / float64(stats.TotalSourceBytesCompleted)) * 100.0
+	}
+
+	err = r.db.QueryRow(`
+		SELECT
+			COALESCE(SUM(CASE WHEN status = 'online' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'paused_courtesy' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'offline' THEN 1 ELSE 0 END), 0)
+		FROM nodes`).Scan(&stats.OnlineNodes, &stats.PausedNodes, &stats.OfflineNodes)
+	if err != nil {
+		return nil, err
+	}
+
+	return &stats, nil
+}
+
+// --- Helpers & Scanners ---
+
+const jobSelectSQL = `
+	SELECT
+		j.id, j.library_id, COALESCE(l.name, ''), j.relative_path, j.output_relative_path,
+		j.source_size_bytes, j.source_mtime, j.output_mtime, j.source_codec, j.source_bitrate_kbps,
+		j.duration_sec, j.stream_map_json, j.status, j.skip_reason, j.force_encode,
+		j.assigned_node_id, COALESCE(n.name, ''), j.output_size_bytes, j.encoder_used,
+		j.progress_percent, j.fps, j.eta_sec, j.retry_count, j.error_message,
+		j.created_at, j.updated_at, j.completed_at
+	FROM jobs j
+	LEFT JOIN libraries l ON l.id = j.library_id
+	LEFT JOIN nodes n ON n.id = j.assigned_node_id`
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func scanLibrary(s scanner) (*protocol.Library, error) {
+	var lib protocol.Library
+	var mode, tier, langsJSON string
+	var skipHEVC, keepDef, keepForced, enabled int
+	err := s.Scan(
+		&lib.ID, &lib.Name, &lib.SourcePath, &mode, &lib.DestinationPath, &lib.ArchivePath,
+		&skipHEVC, &lib.MinBitrateKbps, &lib.MinSavingsPercent, &tier,
+		&langsJSON, &keepDef, &keepForced, &lib.ExtraFFmpegArgs, &enabled,
+		&lib.CreatedAt, &lib.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	lib.OutputMode = protocol.OutputMode(mode)
+	lib.QualityTier = protocol.QualityTier(tier)
+	lib.SkipIfAlreadyHEVC = skipHEVC != 0
+	lib.KeepDefaultAudio = keepDef != 0
+	lib.KeepForcedSubs = keepForced != 0
+	lib.Enabled = enabled != 0
+	if err := json.Unmarshal([]byte(langsJSON), &lib.KeepLanguages); err != nil {
+		lib.KeepLanguages = []string{"eng", "und"}
+	}
+	return &lib, nil
+}
+
+func scanNode(s scanner) (*protocol.Node, error) {
+	var node protocol.Node
+	var capsJSON, rulesJSON, mapJSON, status string
+	err := s.Scan(
+		&node.ID, &node.Name, &node.OS, &node.Arch,
+		&capsJSON, &rulesJSON, &mapJSON, &status, &node.PauseReason,
+		&node.LastHeartbeat, &node.CreatedAt, &node.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	node.Status = protocol.NodeStatus(status)
+	_ = json.Unmarshal([]byte(capsJSON), &node.Capabilities)
+	_ = json.Unmarshal([]byte(rulesJSON), &node.CourtesyRules)
+	_ = json.Unmarshal([]byte(mapJSON), &node.PathMappings)
+	if node.CourtesyRules.PauseOnProcesses == nil {
+		node.CourtesyRules.PauseOnProcesses = []string{}
+	}
+	if node.PathMappings == nil {
+		node.PathMappings = []protocol.PathMapping{}
+	}
+	return &node, nil
+}
+
+func scanJob(s scanner) (*protocol.Job, error) {
+	var job protocol.Job
+	var smJSON, status string
+	var forceEnc int
+	var completedAt sql.NullTime
+	err := s.Scan(
+		&job.ID, &job.LibraryID, &job.LibraryName, &job.RelativePath, &job.OutputRelativePath,
+		&job.SourceSizeBytes, &job.SourceMtime, &job.OutputMtime, &job.SourceCodec, &job.SourceBitrateKbps,
+		&job.DurationSec, &smJSON, &status, &job.SkipReason, &forceEnc,
+		&job.AssignedNodeID, &job.AssignedNodeName, &job.OutputSizeBytes, &job.EncoderUsed,
+		&job.ProgressPercent, &job.FPS, &job.ETASec, &job.RetryCount, &job.ErrorMessage,
+		&job.CreatedAt, &job.UpdatedAt, &completedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	job.Status = protocol.JobStatus(status)
+	job.ForceEncode = forceEnc != 0
+	_ = json.Unmarshal([]byte(smJSON), &job.StreamMap)
+	if completedAt.Valid {
+		t := completedAt.Time
+		job.CompletedAt = &t
+	}
+	return &job, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

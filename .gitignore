@@ -1,0 +1,11 @@
+/dist/
+/data/
+/scratch/
+node.json
+controller.json
+*.db
+*.db-wal
+*.db-shm
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep

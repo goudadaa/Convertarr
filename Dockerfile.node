@@ -1,0 +1,28 @@
+# Stage 1: Build Go Worker Node binary (zero-CGO)
+FROM golang:1.24-bookworm AS go-builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . ./
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/convertarr-node ./cmd/node
+
+# Stage 2: Runtime with ffmpeg + Intel QSV/VAAPI + NVIDIA Container Toolkit env support
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    ffmpeg \
+    intel-media-va-driver \
+    libvpl2 \
+    vainfo \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,video,utility \
+    CONVERTARR_SCRATCH=/scratch
+
+COPY --from=go-builder /out/convertarr-node /usr/local/bin/convertarr-node
+
+VOLUME ["/scratch"]
+ENTRYPOINT ["/usr/local/bin/convertarr-node"]

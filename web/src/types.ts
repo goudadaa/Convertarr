@@ -1,0 +1,194 @@
+export type OutputMode = "overwrite" | "mirror" | "archive";
+export type QualityTier = "high_fidelity" | "balanced" | "compact";
+export type JobStatus =
+  | "pending"
+  | "assigned"
+  | "transferring"
+  | "encoding"
+  | "verifying"
+  | "completed"
+  | "skipped"
+  | "failed";
+export type NodeStatus = "online" | "paused_courtesy" | "offline";
+
+export interface Capabilities {
+  nvenc: boolean;
+  qsv: boolean;
+  cpu: boolean;
+  max_concurrent_gpu: number;
+  max_concurrent_cpu: number;
+}
+
+export interface CourtesyRules {
+  schedule_enabled: boolean;
+  start_hour: number;
+  end_hour: number;
+  pause_on_processes: string[];
+  pause_when_fullscreen: boolean;
+}
+
+export interface PathMapping {
+  controller_prefix: string;
+  node_prefix: string;
+}
+
+export interface SubtitleStream {
+  index: number;
+  codec: string;
+  language: string;
+  forced: boolean;
+}
+
+export interface StreamMap {
+  video_index: number;
+  video_codec: string;
+  pix_fmt: string;
+  is_10bit: boolean;
+  color_primaries?: string;
+  color_trc?: string;
+  color_space?: string;
+  color_range?: string;
+  audio_indices: number[];
+  subtitles: SubtitleStream[];
+}
+
+export interface Library {
+  id: number;
+  name: string;
+  source_path: string;
+  output_mode: OutputMode;
+  destination_path: string;
+  archive_path: string;
+  skip_if_already_hevc: boolean;
+  min_bitrate_kbps: number;
+  min_savings_percent: number;
+  quality_tier: QualityTier;
+  keep_languages: string[];
+  keep_default_audio: boolean;
+  keep_forced_subs: boolean;
+  extra_ffmpeg_args: string;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface Job {
+  id: number;
+  library_id: number;
+  library_name?: string;
+  relative_path: string;
+  output_relative_path: string;
+  source_size_bytes: number;
+  source_mtime: number;
+  output_mtime: number;
+  source_codec: string;
+  source_bitrate_kbps: number;
+  duration_sec: number;
+  stream_map: StreamMap;
+  status: JobStatus;
+  skip_reason: string;
+  force_encode: boolean;
+  assigned_node_id: string;
+  assigned_node_name?: string;
+  output_size_bytes: number;
+  encoder_used: string;
+  progress_percent: number;
+  fps: number;
+  eta_sec: number;
+  retry_count: number;
+  error_message: string;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string;
+}
+
+export interface Node {
+  id: string;
+  name: string;
+  os: string;
+  arch: string;
+  capabilities: Capabilities;
+  courtesy_rules: CourtesyRules;
+  path_mappings: PathMapping[];
+  status: NodeStatus;
+  pause_reason: string;
+  last_heartbeat: string;
+  active_gpu?: number;
+  active_cpu?: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DashboardStats {
+  total_source_bytes_completed: number;
+  total_output_bytes_completed: number;
+  total_saved_bytes: number;
+  overall_savings_percent: number;
+  pending_count: number;
+  active_count: number;
+  completed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  total_jobs: number;
+  aggregate_fps: number;
+  online_nodes: number;
+  paused_nodes: number;
+  offline_nodes: number;
+}
+
+export interface ScanStatusEvent {
+  library_id: number;
+  library_name: string;
+  scanning: boolean;
+  scanned: number;
+  queued: number;
+  skipped: number;
+  error?: string;
+}
+
+export interface PendingPair {
+  id: string;
+  node_id: string;
+  name: string;
+  os: string;
+  arch: string;
+  capabilities: Capabilities;
+  code: string;
+  remote_addr: string;
+  created_at: string;
+}
+
+export interface ClusterSettings {
+  api_key: string;
+  auth_enabled: boolean;
+  lan_url: string;
+  discovery_port: number;
+  binaries_available: {
+    windows: boolean;
+    linux: boolean;
+  };
+}
+
+export interface UIWSMessage {
+  type:
+    | "snapshot"
+    | "job_update"
+    | "job_deleted"
+    | "node_update"
+    | "node_deleted"
+    | "stats_update"
+    | "scan_status"
+    | "pair_request"
+    | "pair_resolved";
+  job?: Job;
+  job_id?: number;
+  node?: Node;
+  node_id?: string;
+  stats?: DashboardStats;
+  scan_status?: ScanStatusEvent;
+  active_jobs?: Job[];
+  nodes?: Node[];
+  pending_pairs?: PendingPair[];
+  pair?: PendingPair;
+  pair_id?: string;
+}

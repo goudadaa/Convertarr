@@ -1,0 +1,1059 @@
+package node
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"convertarr/internal/courtesy"
+	"convertarr/internal/media"
+	"convertarr/internal/protocol"
+
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+)
+
+type Config struct {
+	ControllerURL string
+	APIKey        string
+	Name          string
+	ScratchDir    string
+	PreProbedCaps *protocol.Capabilities
+}
+
+// StateSnapshot reports live worker status to a desktop tray or UI observer.
+type StateSnapshot struct {
+	Connected    bool
+	Paused       bool
+	ManualPaused bool
+	PauseReason  string
+	ActiveJobs   int
+	NodeName     string
+}
+
+type activeJobEntry struct {
+	cancel    context.CancelFunc
+	pid       int
+	suspended bool
+}
+
+type Worker struct {
+	cfg          Config
+	nodeID       string
+	httpClient   *http.Client
+	detectedCaps protocol.Capabilities
+
+	mu             sync.RWMutex
+	caps           protocol.Capabilities
+	rules          protocol.CourtesyRules
+	pathMappings   []protocol.PathMapping
+	courtesyPaused bool
+	manualPaused   bool
+	courtesyReason string
+	connected      bool
+	activeGPU      int
+	activeCPU      int
+	activeJobs     map[int64]*activeJobEntry
+	onStateChange  func(StateSnapshot)
+
+	wsMu    sync.Mutex
+	wsConn  *websocket.Conn
+	wsSend  chan protocol.NodeWSMessage
+	claimCh chan struct{}
+
+	monitor *courtesy.Monitor
+}
+
+func NewWorker(cfg Config) (*Worker, error) {
+	if err := os.MkdirAll(cfg.ScratchDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create scratch dir: %w", err)
+	}
+	nodeID, err := LoadOrCreateNodeID(cfg.ScratchDir)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Name == "" {
+		host, _ := os.Hostname()
+		if host == "" {
+			host = "node-" + nodeID[:8]
+		}
+		cfg.Name = host
+	}
+
+	w := &Worker{
+		cfg:        cfg,
+		nodeID:     nodeID,
+		httpClient: &http.Client{Timeout: 0},
+		activeJobs: make(map[int64]*activeJobEntry),
+		claimCh:    make(chan struct{}, 4),
+	}
+
+	if cfg.PreProbedCaps != nil {
+		w.detectedCaps = *cfg.PreProbedCaps
+	}
+
+	// Default conservative caps until controller sends authoritative config.
+	w.caps = protocol.Capabilities{MaxConcurrentGPU: 1, MaxConcurrentCPU: 0}
+	if cached, err := loadCachedConfig(cfg.ScratchDir); err == nil {
+		w.caps = cached.Capabilities
+		w.rules = cached.CourtesyRules
+		w.pathMappings = cached.PathMappings
+	}
+
+	w.monitor = courtesy.NewMonitor(w.rules, w.onCourtesyPause, w.onCourtesyResume)
+	return w, nil
+}
+
+func (w *Worker) SetStateCallback(fn func(StateSnapshot)) {
+	w.mu.Lock()
+	w.onStateChange = fn
+	w.mu.Unlock()
+	w.emitState()
+}
+
+func (w *Worker) IsManualPaused() bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.manualPaused
+}
+
+func (w *Worker) SetManualPause(paused bool) {
+	w.mu.Lock()
+	if w.manualPaused == paused {
+		w.mu.Unlock()
+		return
+	}
+	wasPaused := w.courtesyPaused || w.manualPaused
+	w.manualPaused = paused
+	nowPaused := w.courtesyPaused || w.manualPaused
+	reason := w.effectivePauseReasonLocked()
+	if !wasPaused && nowPaused {
+		w.suspendActiveProcsLocked()
+	} else if wasPaused && !nowPaused {
+		w.resumeActiveProcsLocked()
+	}
+	activeGPU, activeCPU := w.activeGPU, w.activeCPU
+	w.mu.Unlock()
+
+	if !wasPaused && nowPaused {
+		log.Printf("[node %s] manually paused: %s", w.cfg.Name, reason)
+		w.sendWS(protocol.NodeWSMessage{
+			Type:        "status",
+			NodeID:      w.nodeID,
+			Status:      protocol.NodeStatusPausedCourtesy,
+			PauseReason: reason,
+			ActiveGPU:   activeGPU,
+			ActiveCPU:   activeCPU,
+		})
+	} else if wasPaused && !nowPaused {
+		log.Printf("[node %s] manually resumed", w.cfg.Name)
+		w.sendWS(protocol.NodeWSMessage{
+			Type:      "status",
+			NodeID:    w.nodeID,
+			Status:    protocol.NodeStatusOnline,
+			ActiveGPU: activeGPU,
+			ActiveCPU: activeCPU,
+		})
+		w.triggerClaim()
+	}
+	w.emitState()
+}
+
+func (w *Worker) effectivePauseReasonLocked() string {
+	if w.courtesyPaused && w.courtesyReason != "" {
+		return w.courtesyReason
+	}
+	if w.manualPaused {
+		return "Paused from system tray"
+	}
+	return ""
+}
+
+func (w *Worker) suspendActiveProcsLocked() {
+	for _, entry := range w.activeJobs {
+		if entry.pid > 0 && !entry.suspended {
+			if err := courtesy.SuspendProcess(entry.pid); err == nil {
+				entry.suspended = true
+			} else {
+				log.Printf("[courtesy] suspend pid %d error: %v", entry.pid, err)
+			}
+		}
+	}
+}
+
+func (w *Worker) resumeActiveProcsLocked() {
+	for _, entry := range w.activeJobs {
+		if entry.pid > 0 && entry.suspended {
+			if err := courtesy.ResumeProcess(entry.pid); err == nil {
+				entry.suspended = false
+			} else {
+				log.Printf("[courtesy] resume pid %d error: %v", entry.pid, err)
+			}
+		}
+	}
+}
+
+func (w *Worker) emitState() {
+	w.mu.RLock()
+	cb := w.onStateChange
+	if cb == nil {
+		w.mu.RUnlock()
+		return
+	}
+	snap := StateSnapshot{
+		Connected:    w.connected,
+		Paused:       w.courtesyPaused || w.manualPaused,
+		ManualPaused: w.manualPaused,
+		PauseReason:  w.effectivePauseReasonLocked(),
+		ActiveJobs:   len(w.activeJobs),
+		NodeName:     w.cfg.Name,
+	}
+	w.mu.RUnlock()
+	cb(snap)
+}
+
+func (w *Worker) Run(ctx context.Context) error {
+	det := w.detectedCaps
+	if !det.NVENC && !det.QSV && !det.CPU {
+		log.Printf("[node %s] probing hardware encoders...", w.cfg.Name)
+		probed := media.ProbeEncoders(ctx)
+		det = protocol.Capabilities{
+			NVENC: probed.NVENC,
+			QSV:   probed.QSV,
+			CPU:   probed.CPU,
+		}
+		w.detectedCaps = det
+	}
+	w.mu.Lock()
+	w.caps.NVENC = det.NVENC
+	w.caps.QSV = det.QSV
+	w.caps.CPU = det.CPU
+	if w.caps.MaxConcurrentGPU == 0 && w.caps.MaxConcurrentCPU == 0 {
+		if det.NVENC || det.QSV {
+			w.caps.MaxConcurrentGPU = 1
+		} else {
+			w.caps.MaxConcurrentCPU = 1
+		}
+	}
+	w.mu.Unlock()
+	log.Printf("[node %s] encoders detected: NVENC=%v QSV=%v CPU=%v", w.cfg.Name, det.NVENC, det.QSV, det.CPU)
+
+	go w.monitor.Run(ctx)
+	go w.wsLoop(ctx)
+	go w.heartbeatLoop(ctx)
+	go w.claimLoop(ctx)
+
+	<-ctx.Done()
+	log.Printf("[node %s] shutting down; resuming and stopping active jobs...", w.cfg.Name)
+	w.shutdownActiveJobs()
+	return nil
+}
+
+func (w *Worker) shutdownActiveJobs() {
+	w.mu.Lock()
+	for _, entry := range w.activeJobs {
+		if entry.pid > 0 && entry.suspended {
+			_ = courtesy.ResumeProcess(entry.pid)
+			entry.suspended = false
+		}
+		if entry.cancel != nil {
+			entry.cancel()
+		}
+	}
+	w.mu.Unlock()
+
+	// Brief wait for child cleanup
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		w.mu.RLock()
+		n := len(w.activeJobs)
+		w.mu.RUnlock()
+		if n == 0 {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func (w *Worker) onCourtesyPause(reason string) {
+	w.mu.Lock()
+	wasPaused := w.courtesyPaused || w.manualPaused
+	w.courtesyPaused = true
+	w.courtesyReason = reason
+	if !wasPaused {
+		w.suspendActiveProcsLocked()
+	}
+	effReason := w.effectivePauseReasonLocked()
+	activeGPU, activeCPU := w.activeGPU, w.activeCPU
+	w.mu.Unlock()
+
+	log.Printf("[courtesy] paused: %s", reason)
+	w.sendWS(protocol.NodeWSMessage{
+		Type:        "status",
+		NodeID:      w.nodeID,
+		Status:      protocol.NodeStatusPausedCourtesy,
+		PauseReason: effReason,
+		ActiveGPU:   activeGPU,
+		ActiveCPU:   activeCPU,
+	})
+	w.emitState()
+}
+
+func (w *Worker) onCourtesyResume() {
+	w.mu.Lock()
+	w.courtesyPaused = false
+	w.courtesyReason = ""
+	stillPaused := w.manualPaused
+	effReason := w.effectivePauseReasonLocked()
+	if !stillPaused {
+		w.resumeActiveProcsLocked()
+	}
+	activeGPU, activeCPU := w.activeGPU, w.activeCPU
+	w.mu.Unlock()
+
+	if stillPaused {
+		w.sendWS(protocol.NodeWSMessage{
+			Type:        "status",
+			NodeID:      w.nodeID,
+			Status:      protocol.NodeStatusPausedCourtesy,
+			PauseReason: effReason,
+			ActiveGPU:   activeGPU,
+			ActiveCPU:   activeCPU,
+		})
+		w.emitState()
+		return
+	}
+
+	log.Printf("[courtesy] resumed encoding")
+	w.sendWS(protocol.NodeWSMessage{
+		Type:      "status",
+		NodeID:    w.nodeID,
+		Status:    protocol.NodeStatusOnline,
+		ActiveGPU: activeGPU,
+		ActiveCPU: activeCPU,
+	})
+	w.emitState()
+	w.triggerClaim()
+}
+
+func (w *Worker) wsLoop(ctx context.Context) {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := w.connectAndServeWS(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			log.Printf("[ws] disconnected: %v (reconnecting in %s)", err, backoff)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, 15*time.Second)
+	}
+}
+
+func (w *Worker) connectAndServeWS(ctx context.Context) error {
+	wsURL, err := buildWSURL(w.cfg.ControllerURL)
+	if err != nil {
+		return err
+	}
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer "+w.cfg.APIKey)
+
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, wsURL, headers)
+	if err != nil {
+		return err
+	}
+
+	sendCh := make(chan protocol.NodeWSMessage, 64)
+	w.wsMu.Lock()
+	w.wsConn = conn
+	w.wsSend = sendCh
+	w.wsMu.Unlock()
+
+	w.mu.Lock()
+	w.connected = true
+	activeGPU, activeCPU := w.activeGPU, w.activeCPU
+	paused := w.courtesyPaused || w.manualPaused
+	pauseReason := w.effectivePauseReasonLocked()
+	w.mu.Unlock()
+	w.emitState()
+
+	defer func() {
+		w.mu.Lock()
+		w.connected = false
+		w.mu.Unlock()
+		w.emitState()
+		w.wsMu.Lock()
+		w.wsConn = nil
+		w.wsSend = nil
+		w.wsMu.Unlock()
+		close(sendCh)
+		_ = conn.Close()
+	}()
+
+	// Dedicated writer goroutine
+	writeErrCh := make(chan error, 1)
+	go func() {
+		for msg := range sendCh {
+			_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if err := conn.WriteJSON(msg); err != nil {
+				writeErrCh <- err
+				return
+			}
+		}
+		writeErrCh <- nil
+	}()
+
+	// Register node immediately
+	w.sendWS(protocol.NodeWSMessage{
+		Type:         "register",
+		NodeID:       w.nodeID,
+		Name:         w.cfg.Name,
+		OS:           runtime.GOOS,
+		Arch:         runtime.GOARCH,
+		Capabilities: &w.detectedCaps,
+		ActiveGPU:    activeGPU,
+		ActiveCPU:    activeCPU,
+	})
+	if paused {
+		w.sendWS(protocol.NodeWSMessage{
+			Type:        "status",
+			NodeID:      w.nodeID,
+			Status:      protocol.NodeStatusPausedCourtesy,
+			PauseReason: pauseReason,
+			ActiveGPU:   activeGPU,
+			ActiveCPU:   activeCPU,
+		})
+	}
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		for {
+			var msg protocol.NodeWSMessage
+			if err := conn.ReadJSON(&msg); err != nil {
+				readErrCh <- err
+				return
+			}
+			w.handleIncomingWS(msg)
+		}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil
+	case err := <-readErrCh:
+		return err
+	case err := <-writeErrCh:
+		return err
+	}
+}
+
+func (w *Worker) handleIncomingWS(msg protocol.NodeWSMessage) {
+	switch msg.Type {
+	case "config_update":
+		if msg.Config == nil {
+			return
+		}
+		w.mu.Lock()
+		w.caps.MaxConcurrentGPU = msg.Config.Capabilities.MaxConcurrentGPU
+		w.caps.MaxConcurrentCPU = msg.Config.Capabilities.MaxConcurrentCPU
+		w.rules = msg.Config.CourtesyRules
+		w.pathMappings = msg.Config.PathMappings
+		w.mu.Unlock()
+
+		_ = saveCachedConfig(w.cfg.ScratchDir, *msg.Config)
+		w.monitor.UpdateRules(msg.Config.CourtesyRules)
+		w.triggerClaim()
+
+	case "job_cancel":
+		if msg.JobID <= 0 {
+			return
+		}
+		w.mu.Lock()
+		if entry, ok := w.activeJobs[msg.JobID]; ok {
+			if entry.pid > 0 && entry.suspended {
+				_ = courtesy.ResumeProcess(entry.pid)
+				entry.suspended = false
+			}
+			if entry.cancel != nil {
+				entry.cancel()
+			}
+		}
+		w.mu.Unlock()
+	}
+}
+
+func (w *Worker) heartbeatLoop(ctx context.Context) {
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.mu.RLock()
+			connected := w.connected
+			paused := w.courtesyPaused || w.manualPaused
+			reason := w.effectivePauseReasonLocked()
+			activeGPU := w.activeGPU
+			activeCPU := w.activeCPU
+			w.mu.RUnlock()
+			if !connected {
+				continue
+			}
+			status := protocol.NodeStatusOnline
+			if paused {
+				status = protocol.NodeStatusPausedCourtesy
+			}
+			w.sendWS(protocol.NodeWSMessage{
+				Type:        "heartbeat",
+				NodeID:      w.nodeID,
+				Status:      status,
+				PauseReason: reason,
+				ActiveGPU:   activeGPU,
+				ActiveCPU:   activeCPU,
+			})
+		}
+	}
+}
+
+func (w *Worker) claimLoop(ctx context.Context) {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.tryClaimSlots(ctx)
+		case <-w.claimCh:
+			w.tryClaimSlots(ctx)
+		}
+	}
+}
+
+func (w *Worker) triggerClaim() {
+	select {
+	case w.claimCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Worker) tryClaimSlots(ctx context.Context) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		enc, isGPU, ok := w.reserveSlot()
+		if !ok {
+			return
+		}
+
+		claim, err := w.claimJob(ctx, enc)
+		if err != nil {
+			w.releaseSlot(isGPU)
+			return
+		}
+		if claim == nil {
+			w.releaseSlot(isGPU)
+			return
+		}
+
+		go w.executeJob(ctx, claim, enc, isGPU)
+	}
+}
+
+func (w *Worker) reserveSlot() (encoder string, isGPU bool, ok bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if !w.connected || w.courtesyPaused || w.manualPaused {
+		return "", false, false
+	}
+
+	// Fill GPU slots before CPU slots.
+	if w.activeGPU < w.caps.MaxConcurrentGPU && (w.detectedCaps.NVENC || w.detectedCaps.QSV) {
+		w.activeGPU++
+		if w.detectedCaps.NVENC {
+			return "hevc_nvenc", true, true
+		}
+		return "hevc_qsv", true, true
+	}
+
+	if w.activeCPU < w.caps.MaxConcurrentCPU && w.detectedCaps.CPU {
+		w.activeCPU++
+		return "libx265", false, true
+	}
+
+	return "", false, false
+}
+
+func (w *Worker) releaseSlot(isGPU bool) {
+	w.mu.Lock()
+	if isGPU && w.activeGPU > 0 {
+		w.activeGPU--
+	} else if !isGPU && w.activeCPU > 0 {
+		w.activeCPU--
+	}
+	w.mu.Unlock()
+}
+
+func (w *Worker) claimJob(ctx context.Context, encoder string) (*protocol.ClaimResponse, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	body, _ := json.Marshal(protocol.ClaimRequest{Encoder: encoder})
+	u := fmt.Sprintf("%s/api/nodes/%s/claim", strings.TrimRight(w.cfg.ControllerURL, "/"), url.PathEscape(w.nodeID))
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+w.cfg.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := w.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNoContent {
+		return nil, nil
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("claim HTTP %d", resp.StatusCode)
+	}
+
+	var claim protocol.ClaimResponse
+	if err := json.NewDecoder(resp.Body).Decode(&claim); err != nil {
+		return nil, err
+	}
+	return &claim, nil
+}
+
+func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResponse, encoder string, isGPU bool) {
+	jobCtx, cancel := context.WithCancel(parentCtx)
+	jobID := claim.Job.ID
+	scratchJobDir := filepath.Join(w.cfg.ScratchDir, strconv.FormatInt(jobID, 10))
+
+	w.mu.Lock()
+	w.activeJobs[jobID] = &activeJobEntry{cancel: cancel}
+	w.mu.Unlock()
+	w.emitState()
+
+	defer func() {
+		cancel()
+		w.mu.Lock()
+		delete(w.activeJobs, jobID)
+		w.mu.Unlock()
+		w.releaseSlot(isGPU)
+		w.emitState()
+		_ = os.RemoveAll(scratchJobDir)
+		w.triggerClaim()
+	}()
+
+	// 1. Acquire source (mapped local path or HTTP Range download)
+	w.mu.RLock()
+	mappings := append([]protocol.PathMapping(nil), w.pathMappings...)
+	w.mu.RUnlock()
+
+	inputPath, mapped := ResolveMappedPath(claim.SourceFullPath, mappings, claim.Job.SourceSizeBytes)
+	if !mapped {
+		w.sendJobProgress(jobID, protocol.JobStatusTransferring, 0, 0, 0, encoder)
+		var err error
+		for attempt := 1; attempt <= 2; attempt++ {
+			inputPath, err = DownloadSource(jobCtx, w.httpClient, w.cfg.ControllerURL, w.cfg.APIKey, jobID, scratchJobDir, claim.Job.SourceSizeBytes)
+			if err == nil {
+				break
+			}
+			if jobCtx.Err() != nil {
+				return
+			}
+			time.Sleep(time.Second)
+		}
+		if err != nil {
+			w.reportFail(jobID, "download source failed: "+err.Error())
+			return
+		}
+	}
+
+	if err := os.MkdirAll(scratchJobDir, 0o755); err != nil {
+		w.reportFail(jobID, "create scratch dir: "+err.Error())
+		return
+	}
+	outputPath := filepath.Join(scratchJobDir, "output.mkv")
+
+	// 2. Encode with FFmpeg
+	args, err := media.BuildEncodeArgs(inputPath, outputPath, encoder, claim.QualityTier, claim.Job.StreamMap, claim.ExtraFFmpegArgs)
+	if err != nil {
+		w.reportFail(jobID, "build ffmpeg args: "+err.Error())
+		return
+	}
+
+	w.sendJobProgress(jobID, protocol.JobStatusEncoding, 0, 0, 0, encoder)
+	if err := w.runFFmpeg(jobCtx, jobID, encoder, claim.Job.DurationSec, args); err != nil {
+		if parentCtx.Err() != nil {
+			return
+		}
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+		w.reportFail(jobID, err.Error())
+		return
+	}
+
+	// 3. Post-encode guardrail verification
+	w.sendJobProgress(jobID, protocol.JobStatusVerifying, 100, 0, 0, encoder)
+	if _, err := media.VerifyOutput(jobCtx, outputPath, claim.Job.DurationSec); err != nil {
+		w.reportFail(jobID, "verification failed: "+err.Error())
+		return
+	}
+
+	outInfo, err := os.Stat(outputPath)
+	if err != nil {
+		w.reportFail(jobID, "stat output.mkv: "+err.Error())
+		return
+	}
+	if claim.Job.SourceSizeBytes > 0 && claim.MinSavingsPercent > 0 {
+		savings := (1.0 - (float64(outInfo.Size()) / float64(claim.Job.SourceSizeBytes))) * 100.0
+		if savings < claim.MinSavingsPercent {
+			reason := fmt.Sprintf("Savings below threshold: %.1f%%", savings)
+			log.Printf("[node %s] job %d skipped: %s", w.cfg.Name, jobID, reason)
+			w.reportSkip(jobID, reason)
+			return
+		}
+	}
+
+	// 4. Upload output.mkv for atomic commit
+	if err := UploadResult(jobCtx, w.httpClient, w.cfg.ControllerURL, w.cfg.APIKey, jobID, outputPath, encoder); err != nil {
+		if jobCtx.Err() != nil {
+			return
+		}
+		w.reportFail(jobID, "upload result failed: "+err.Error())
+		return
+	}
+	log.Printf("[node %s] job %d completed (%s)", w.cfg.Name, jobID, claim.Job.RelativePath)
+}
+
+func (w *Worker) runFFmpeg(ctx context.Context, jobID int64, encoder string, durationSec float64, args []string) error {
+	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	setProcessGroup(cmd)
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return err
+	}
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start ffmpeg: %w", err)
+	}
+
+	pid := cmd.Process.Pid
+	w.mu.Lock()
+	if entry, ok := w.activeJobs[jobID]; ok {
+		entry.pid = pid
+		if w.courtesyPaused || w.manualPaused {
+			if err := courtesy.SuspendProcess(pid); err == nil {
+				entry.suspended = true
+			}
+		}
+	}
+	w.mu.Unlock()
+
+	defer func() {
+		w.mu.Lock()
+		if entry, ok := w.activeJobs[jobID]; ok {
+			if entry.suspended && entry.pid > 0 {
+				_ = courtesy.ResumeProcess(entry.pid)
+				entry.suspended = false
+			}
+			entry.pid = 0
+		}
+		w.mu.Unlock()
+	}()
+
+	// Tail stderr (last 4KB)
+	stderrTail := &tailBuffer{max: 4096}
+	stderrDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(stderrTail, stderr)
+		close(stderrDone)
+	}()
+
+	var state media.ProgressState
+	lastEmit := time.Time{}
+	scanner := bufio.NewScanner(stdout)
+	for scanner.Scan() {
+		if media.ParseProgressLine(scanner.Text(), durationSec, &state) {
+			now := time.Now()
+			if now.Sub(lastEmit) >= 500*time.Millisecond {
+				lastEmit = now
+				w.sendJobProgress(jobID, protocol.JobStatusEncoding, state.Percent, state.FPS, state.ETASec, encoder)
+			}
+		}
+	}
+
+	<-stderrDone
+	if err := cmd.Wait(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		msg := strings.TrimSpace(stderrTail.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("ffmpeg failed: %s", msg)
+	}
+	return nil
+}
+
+func (w *Worker) sendJobProgress(jobID int64, status protocol.JobStatus, pct, fps float64, etaSec int, encoder string) {
+	w.sendWS(protocol.NodeWSMessage{
+		Type:            "progress",
+		NodeID:          w.nodeID,
+		JobID:           jobID,
+		JobStatus:       status,
+		ProgressPercent: pct,
+		FPS:             fps,
+		ETASec:          etaSec,
+		EncoderUsed:     encoder,
+	})
+}
+
+func (w *Worker) reportSkip(jobID int64, reason string) {
+	w.postJobJSON(jobID, "skip", protocol.SkipReport{Reason: reason})
+}
+
+func (w *Worker) reportFail(jobID int64, errMsg string) {
+	w.postJobJSON(jobID, "fail", protocol.FailReport{Error: errMsg})
+}
+
+func (w *Worker) postJobJSON(jobID int64, action string, payload any) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	data, _ := json.Marshal(payload)
+	u := fmt.Sprintf("%s/api/jobs/%d/%s", strings.TrimRight(w.cfg.ControllerURL, "/"), jobID, action)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(data))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+w.cfg.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := w.httpClient.Do(req)
+	if err == nil {
+		resp.Body.Close()
+	}
+}
+
+func (w *Worker) sendWS(msg protocol.NodeWSMessage) {
+	w.wsMu.Lock()
+	ch := w.wsSend
+	w.wsMu.Unlock()
+	if ch == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	select {
+	case ch <- msg:
+	default:
+	}
+}
+
+func buildWSURL(controllerURL string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(controllerURL))
+	if err != nil {
+		return "", err
+	}
+	switch u.Scheme {
+	case "https":
+		u.Scheme = "wss"
+	case "http", "":
+		u.Scheme = "ws"
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/ws/node"
+	return u.String(), nil
+}
+
+// LoadOrCreateNodeID returns the persistent UUID stored in <scratchDir>/node.id.
+func LoadOrCreateNodeID(scratchDir string) (string, error) {
+	if err := os.MkdirAll(scratchDir, 0o755); err != nil {
+		return "", err
+	}
+	p := filepath.Join(scratchDir, "node.id")
+	if b, err := os.ReadFile(p); err == nil {
+		if id := strings.TrimSpace(string(b)); id != "" {
+			return id, nil
+		}
+	}
+	id := uuid.NewString()
+	if err := os.WriteFile(p, []byte(id+"\n"), 0o644); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+// PairWithController requests cluster approval from the Controller's Web UI
+// and polls until approved, returning the issued API key.
+func PairWithController(
+	ctx context.Context,
+	controllerURL, nodeID, name string,
+	caps protocol.Capabilities,
+	onCode func(code string),
+) (string, error) {
+	client := &http.Client{Timeout: 10 * time.Second}
+	base := strings.TrimRight(controllerURL, "/")
+
+	for {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+
+		reqPayload, _ := json.Marshal(protocol.PairRequest{
+			NodeID:       nodeID,
+			Name:         name,
+			OS:           runtime.GOOS,
+			Arch:         runtime.GOARCH,
+			Capabilities: caps,
+		})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/api/pair/request", bytes.NewReader(reqPayload))
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			log.Printf("[pair] request to %s failed: %v (retrying in 3s)", base, err)
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(3 * time.Second):
+				continue
+			}
+		}
+
+		var pr protocol.PairResponse
+		decErr := json.NewDecoder(resp.Body).Decode(&pr)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || decErr != nil || pr.PairID == "" {
+			log.Printf("[pair] unexpected response (%d): retrying in 3s", resp.StatusCode)
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(3 * time.Second):
+				continue
+			}
+		}
+
+		log.Printf("[pair] waiting for Web UI approval at %s (verification code: %s)", base, pr.Code)
+		if onCode != nil {
+			onCode(pr.Code)
+		}
+
+		// Poll status until approved, rejected, or expired.
+		for {
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
+
+			pollURL := fmt.Sprintf("%s/api/pair/status/%s?node_id=%s", base, url.PathEscape(pr.PairID), url.QueryEscape(nodeID))
+			pReq, err := http.NewRequestWithContext(ctx, http.MethodGet, pollURL, nil)
+			if err != nil {
+				continue
+			}
+			pResp, err := client.Do(pReq)
+			if err != nil {
+				continue
+			}
+			var st protocol.PairStatusResponse
+			_ = json.NewDecoder(pResp.Body).Decode(&st)
+			_ = pResp.Body.Close()
+
+			switch st.Status {
+			case "approved":
+				if st.APIKey != "" {
+					return st.APIKey, nil
+				}
+			case "rejected":
+				return "", errors.New("pairing request was rejected in Web UI")
+			case "expired":
+				// Break inner loop to create a fresh pairing request.
+				break
+			default:
+				continue
+			}
+			break
+		}
+	}
+}
+
+func loadCachedConfig(scratchDir string) (*protocol.NodeConfigUpdate, error) {
+	b, err := os.ReadFile(filepath.Join(scratchDir, "config_cache.json"))
+	if err != nil {
+		return nil, err
+	}
+	var cfg protocol.NodeConfigUpdate
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func saveCachedConfig(scratchDir string, cfg protocol.NodeConfigUpdate) error {
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(scratchDir, "config_cache.json"), b, 0o644)
+}
+
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.max {
+		t.buf = append([]byte(nil), t.buf[len(t.buf)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}

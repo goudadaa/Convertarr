@@ -1,0 +1,76 @@
+package node
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"convertarr/internal/protocol"
+)
+
+func TestResolveMappedPath(t *testing.T) {
+	localRoot := t.TempDir()
+	mediaFile := filepath.Join(localRoot, "movies", "sample.mp4")
+	if err := os.MkdirAll(filepath.Dir(mediaFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mediaFile, []byte("1234567890"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mappings := []protocol.PathMapping{
+		{ControllerPrefix: "/media", NodePrefix: localRoot},
+	}
+
+	got, ok := ResolveMappedPath("/media/movies/sample.mp4", mappings, 10)
+	if !ok || got != mediaFile {
+		t.Fatalf("expected mapped path %q, got %q (ok=%v)", mediaFile, got, ok)
+	}
+
+	// Size mismatch should reject local mapping
+	if _, ok := ResolveMappedPath("/media/movies/sample.mp4", mappings, 999); ok {
+		t.Fatal("expected size mismatch to reject mapped path")
+	}
+}
+
+func TestDownloadSourceWithResume(t *testing.T) {
+	payload := []byte("0123456789abcdef0123456789abcdef")
+	srcDir := t.TempDir()
+	srcFile := filepath.Join(srcDir, "source.bin")
+	if err := os.WriteFile(srcFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		http.ServeFile(w, r, srcFile)
+	}))
+	defer srv.Close()
+
+	scratchJobDir := filepath.Join(t.TempDir(), "1")
+	if err := os.MkdirAll(scratchJobDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-populate partial file with first 10 bytes
+	if err := os.WriteFile(filepath.Join(scratchJobDir, "input.part"), payload[:10], 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gotPath, err := DownloadSource(context.Background(), http.DefaultClient, srv.URL, "test-key", 1, scratchJobDir, int64(len(payload)))
+	if err != nil {
+		t.Fatalf("DownloadSource resume: %v", err)
+	}
+	got, err := os.ReadFile(gotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("expected resumed payload %q, got %q", payload, got)
+	}
+}
