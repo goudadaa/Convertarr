@@ -27,13 +27,24 @@ type controllerPacket struct {
 }
 
 // DetectLANIP returns the best non-loopback IPv4 LAN address on the host,
-// preferring private RFC1918 addresses and falling back to 127.0.0.1.
+// probing the primary outbound route first, then preferring physical RFC1918
+// interfaces over virtual/container bridges, and falling back to 127.0.0.1.
 func DetectLANIP() string {
+	if conn, err := net.Dial("udp4", "1.1.1.1:80"); err == nil {
+		defer conn.Close()
+		if udpAddr, ok := conn.LocalAddr().(*net.UDPAddr); ok && udpAddr.IP != nil {
+			if ip4 := udpAddr.IP.To4(); ip4 != nil && !ip4.IsLoopback() && !ip4.IsLinkLocalUnicast() {
+				return ip4.String()
+			}
+		}
+	}
+
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return "127.0.0.1"
 	}
 
+	var virtualPrivate string
 	var fallback string
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
@@ -43,6 +54,7 @@ func DetectLANIP() string {
 		if err != nil {
 			continue
 		}
+		isVirtual := isVirtualInterfaceName(iface.Name)
 		for _, addr := range addrs {
 			ipNet, ok := addr.(*net.IPNet)
 			if !ok || ipNet.IP == nil {
@@ -53,17 +65,34 @@ func DetectLANIP() string {
 				continue
 			}
 			if isPrivateIPv4(ip4) {
-				return ip4.String()
-			}
-			if fallback == "" {
+				if !isVirtual {
+					return ip4.String()
+				}
+				if virtualPrivate == "" {
+					virtualPrivate = ip4.String()
+				}
+			} else if fallback == "" {
 				fallback = ip4.String()
 			}
 		}
+	}
+	if virtualPrivate != "" {
+		return virtualPrivate
 	}
 	if fallback != "" {
 		return fallback
 	}
 	return "127.0.0.1"
+}
+
+func isVirtualInterfaceName(name string) bool {
+	lower := strings.ToLower(name)
+	for _, prefix := range []string{"docker", "br-", "veth", "virbr", "cni", "flannel", "podman"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func isPrivateIPv4(ip net.IP) bool {

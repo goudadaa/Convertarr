@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"convertarr/internal/database"
+	"convertarr/internal/discovery"
 	"convertarr/internal/protocol"
 	"convertarr/internal/scanner"
 )
@@ -404,6 +405,49 @@ func TestUpdateManagerAndNodeHashComparison(t *testing.T) {
 	}
 	if um.AutoUpdateNodes() {
 		t.Fatal("expected AutoUpdateNodes false after toggle")
+	}
+}
+
+func TestEffectiveBaseURL(t *testing.T) {
+	s := &Server{}
+
+	// 1. Non-loopback request Host overrides stale loopback lanURL
+	s.SetOnboardingOptions("http://127.0.0.1:8090", 8091, "")
+	req := httptest.NewRequest(http.MethodGet, "http://192.168.1.77:8090/api/settings", nil)
+	if got := s.effectiveBaseURL(req); got != "http://192.168.1.77:8090" {
+		t.Fatalf("expected request host to win over loopback lanURL, got %q", got)
+	}
+
+	// 2. Non-loopback request Host overrides Docker bridge lanURL
+	s.SetOnboardingOptions("http://172.17.0.2:8090", 8091, "")
+	if got := s.effectiveBaseURL(req); got != "http://192.168.1.77:8090" {
+		t.Fatalf("expected request host to win over Docker bridge lanURL, got %q", got)
+	}
+
+	// 3. Loopback request Host uses non-loopback lanURL
+	s.SetOnboardingOptions("http://192.168.1.50:8090", 8091, "")
+	reqLocal := httptest.NewRequest(http.MethodGet, "http://localhost:8090/api/settings", nil)
+	if got := s.effectiveBaseURL(reqLocal); got != "http://192.168.1.50:8090" {
+		t.Fatalf("expected non-loopback lanURL for localhost request, got %q", got)
+	}
+
+	// 4. Reverse proxy X-Forwarded-Proto + X-Forwarded-Host
+	s.SetOnboardingOptions("http://127.0.0.1:8090", 8091, "")
+	reqProxy := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8090/api/settings", nil)
+	reqProxy.Header.Set("X-Forwarded-Proto", "https")
+	reqProxy.Header.Set("X-Forwarded-Host", "convertarr.home.arpa")
+	if got := s.effectiveBaseURL(reqProxy); got != "https://convertarr.home.arpa" {
+		t.Fatalf("expected forwarded https origin, got %q", got)
+	}
+
+	// 5. Loopback request Host + loopback lanURL re-detects LAN IP and preserves port 9090
+	s.SetOnboardingOptions("http://127.0.0.1:9090", 8091, "")
+	reqLocal9090 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:9090/api/settings", nil)
+	got := s.effectiveBaseURL(reqLocal9090)
+	detected := discovery.DetectLANIP()
+	want := "http://" + detected + ":9090"
+	if got != want {
+		t.Fatalf("expected %q when re-detecting with port 9090, got %q", want, got)
 	}
 }
 

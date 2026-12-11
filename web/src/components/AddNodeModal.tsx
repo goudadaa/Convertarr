@@ -51,7 +51,11 @@ export function AddNodeModal({ open, onClose, settings }: AddNodeModalProps) {
   }, []);
 
   const apiKey = settings?.api_key || "";
-  const baseURL = settings?.lan_url || window.location.origin;
+  const isLoopbackURL = (u: string) => /^https?:\/\/(localhost|127\.|\[?::1\]?|0\.0\.0\.0)(:|\/|$)/i.test(u);
+  const baseURL =
+    settings?.lan_url && (!isLoopbackURL(settings.lan_url) || isLoopbackURL(window.location.origin))
+      ? settings.lan_url
+      : window.location.origin;
   const discPort = settings?.discovery_port || 8091;
   const hasWinBin = settings?.binaries_available?.windows ?? false;
   const hasLinBin = settings?.binaries_available?.linux ?? false;

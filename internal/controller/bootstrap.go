@@ -3,10 +3,14 @@ package controller
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"convertarr/internal/discovery"
 )
 
 // FindNodeBinary locates a pre-built worker binary for Windows or Linux.
@@ -45,16 +49,88 @@ func FindNodeBinary(binariesDir, target string) (string, string, bool) {
 	return "", filename, false
 }
 
+func splitHostOnly(hostport string) string {
+	hostport = strings.TrimSpace(hostport)
+	if host, _, err := net.SplitHostPort(hostport); err == nil {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(hostport, "[]")
+}
+
+func extractPort(hostport string) string {
+	if _, port, err := net.SplitHostPort(strings.TrimSpace(hostport)); err == nil {
+		return port
+	}
+	return ""
+}
+
+func isLoopbackHost(hostport string) bool {
+	host := strings.ToLower(strings.TrimSuffix(splitHostOnly(hostport), "."))
+	if host == "" || host == "localhost" || host == "0.0.0.0" || host == "::" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsUnspecified()
+	}
+	return false
+}
+
+func isLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return true
+	}
+	return isLoopbackHost(u.Host)
+}
+
 func (s *Server) effectiveBaseURL(r *http.Request) string {
+	scheme := "http"
+	var reqHost string
+	if r != nil {
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		if xfHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfHost != "" {
+			if idx := strings.IndexByte(xfHost, ','); idx >= 0 {
+				xfHost = xfHost[:idx]
+			}
+			reqHost = strings.TrimSpace(xfHost)
+		} else {
+			reqHost = strings.TrimSpace(r.Host)
+		}
+	}
+
+	if reqHost != "" && !isLoopbackHost(reqHost) {
+		return scheme + "://" + reqHost
+	}
+	if s.lanURL != "" && !isLoopbackURL(s.lanURL) {
+		return strings.TrimRight(s.lanURL, "/")
+	}
+
+	if ip := discovery.DetectLANIP(); ip != "" && !isLoopbackHost(ip) {
+		port := ""
+		if s.lanURL != "" {
+			if u, err := url.Parse(s.lanURL); err == nil {
+				port = u.Port()
+			}
+		}
+		if port == "" {
+			port = extractPort(reqHost)
+		}
+		if port == "" {
+			port = "8090"
+		}
+		if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+			return fmt.Sprintf("%s://%s", scheme, ip)
+		}
+		return fmt.Sprintf("%s://%s:%s", scheme, ip, port)
+	}
+
 	if s.lanURL != "" {
 		return strings.TrimRight(s.lanURL, "/")
 	}
-	scheme := "http"
-	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
-		scheme = "https"
-	}
-	if r.Host != "" {
-		return scheme + "://" + r.Host
+	if reqHost != "" {
+		return scheme + "://" + reqHost
 	}
 	return "http://localhost:8090"
 }
