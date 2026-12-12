@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -36,6 +37,8 @@ type controllerFileConfig struct {
 }
 
 func main() {
+	restarted := os.Getenv("CONVERTARR_RESTARTED") == "1"
+	_ = os.Unsetenv("CONVERTARR_RESTARTED")
 	updater.CleanupOldBinary()
 	exeDir := executableDir()
 	defaultDB := filepath.Join(exeDir, "data", "convertarr.db")
@@ -93,6 +96,10 @@ func main() {
 		}
 	}
 
+	if restarted {
+		noBrowser = true
+	}
+
 	db, err := database.Open(dbPath)
 	if err != nil {
 		log.Fatalf("open database: %v", err)
@@ -134,13 +141,17 @@ func main() {
 
 	go srv.StartLeaseReaper(ctx)
 	go updMgr.RunPeriodicCheck(ctx)
+	discDone := make(chan struct{})
 	if discoveryPort > 0 && httpPort > 0 {
 		go func() {
+			defer close(discDone)
 			log.Printf("[discovery] UDP LAN auto-discovery listening on :%d (advertising %s)", discoveryPort, lanURL)
 			if err := discovery.ServeResponder(ctx, discoveryPort, httpPort); err != nil {
 				log.Printf("[discovery] responder stopped: %v", err)
 			}
 		}()
+	} else {
+		close(discDone)
 	}
 	if scanInterval > 0 {
 		go func() {
@@ -149,7 +160,7 @@ func main() {
 		}()
 	}
 
-	ln, err := net.Listen("tcp", listenAddr)
+	ln, err := listenWithRetry(listenAddr, 5*time.Second)
 	if err != nil {
 		log.Fatalf("listen %s: %v", listenAddr, err)
 	}
@@ -159,15 +170,13 @@ func main() {
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
+	var restartMu sync.Mutex
+	var restartExePath string
 	updMgr.SetRestartHook(func(exePath string) {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = httpServer.Shutdown(shutCtx)
-		cancel()
-		if err := updater.RestartSelf(exePath, os.Args[1:]); err != nil {
-			log.Printf("[updater] restart failed: %v", err)
-			return
-		}
-		os.Exit(0)
+		restartMu.Lock()
+		restartExePath = exePath
+		restartMu.Unlock()
+		stop()
 	})
 
 	go func() {
@@ -189,6 +198,33 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutdownCtx)
+	select {
+	case <-discDone:
+	case <-time.After(2 * time.Second):
+	}
+	_ = db.Close()
+
+	restartMu.Lock()
+	targetExe := restartExePath
+	restartMu.Unlock()
+	if targetExe != "" {
+		log.Printf("[updater] launching updated controller binary: %s", targetExe)
+		if err := updater.RestartSelf(targetExe, os.Args[1:]); err != nil {
+			log.Printf("[updater] restart failed: %v", err)
+			os.Exit(1)
+		}
+	}
+}
+
+func listenWithRetry(addr string, maxWait time.Duration) (net.Listener, error) {
+	deadline := time.Now().Add(maxWait)
+	for {
+		ln, err := net.Listen("tcp", addr)
+		if err == nil || time.Now().After(deadline) {
+			return ln, err
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func executableDir() string {

@@ -15,5 +15,5 @@ func RestartSelf(exePath string, args []string) error {
 		return nil
 	}
 	argv := append([]string{exePath}, args...)
-	return syscall.Exec(exePath, argv, os.Environ())
+	return syscall.Exec(exePath, argv, append(os.Environ(), "CONVERTARR_RESTARTED=1"))
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -98,6 +99,10 @@ func ApplyBinarySwap(newBinaryPath string) (string, error) {
 	if runtime.GOOS == "windows" {
 		oldPath := exePath + ".old"
 		_ = os.Remove(oldPath)
+		if _, statErr := os.Stat(oldPath); statErr == nil {
+			oldPath = fmt.Sprintf("%s.old.%d", exePath, os.Getpid())
+			_ = os.Remove(oldPath)
+		}
 		if err := os.Rename(exePath, oldPath); err != nil {
 			_ = os.Remove(tmpSameFS)
 			return "", fmt.Errorf("move running windows binary to .old: %w", err)
@@ -126,8 +131,40 @@ func CleanupOldBinary() {
 	if resolved, err := filepath.EvalSymlinks(exePath); err == nil {
 		exePath = resolved
 	}
-	_ = os.Remove(exePath + ".old")
+	if cleanupOldBinaryForPath(exePath) || runtime.GOOS != "windows" {
+		return
+	}
+	// On Windows the exiting parent process may still hold a brief lock on .old; retry asynchronously.
+	go func(target string) {
+		for _, d := range []time.Duration{
+			250 * time.Millisecond,
+			500 * time.Millisecond,
+			1 * time.Second,
+			1 * time.Second,
+			2 * time.Second,
+			3 * time.Second,
+		} {
+			time.Sleep(d)
+			if cleanupOldBinaryForPath(target) {
+				return
+			}
+		}
+	}(exePath)
+}
+
+func cleanupOldBinaryForPath(exePath string) bool {
 	_ = os.Remove(exePath + ".new")
+	allRemoved := true
+	candidates := []string{exePath + ".old"}
+	if matches, err := filepath.Glob(exePath + ".old.*"); err == nil {
+		candidates = append(candidates, matches...)
+	}
+	for _, p := range candidates {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			allRemoved = false
+		}
+	}
+	return allRemoved
 }
 
 func copyFile(src, dst string, mode os.FileMode) error {

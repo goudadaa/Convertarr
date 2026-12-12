@@ -84,6 +84,15 @@ func main() {
 	var workerMu sync.RWMutex
 	var activeWorker *node.Worker
 
+	var restartMu sync.Mutex
+	var restartExePath string
+	requestRestart := func(exePath string) {
+		restartMu.Lock()
+		restartExePath = exePath
+		restartMu.Unlock()
+		stop()
+	}
+
 	trayApp := tray.NewApp(tray.State{
 		Kind:          tray.StatusConnecting,
 		Summary:       "Starting...",
@@ -196,15 +205,7 @@ func main() {
 		activeWorker = w
 		workerMu.Unlock()
 
-		w.SetRestartCallback(func(exePath string) {
-			stop()
-			time.Sleep(250 * time.Millisecond)
-			if err := updater.RestartSelf(exePath, os.Args[1:]); err != nil {
-				log.Printf("[updater] restart failed: %v", err)
-				return
-			}
-			os.Exit(0)
-		})
+		w.SetRestartCallback(requestRestart)
 
 		w.SetStateCallback(func(s node.StateSnapshot) {
 			kind := tray.StatusOffline
@@ -243,15 +244,33 @@ func main() {
 	}
 
 	if runtime.GOOS == "windows" && !noTray {
-		go runPipeline()
+		pipelineDone := make(chan struct{})
+		go func() {
+			defer close(pipelineDone)
+			runPipeline()
+		}()
 		if err := trayApp.Run(ctx); err != nil {
 			log.Printf("[tray] error: %v", err)
 		}
 		stop()
-		return
+		select {
+		case <-pipelineDone:
+		case <-time.After(5 * time.Second):
+		}
+	} else {
+		runPipeline()
 	}
 
-	runPipeline()
+	restartMu.Lock()
+	targetExe := restartExePath
+	restartMu.Unlock()
+	if targetExe != "" {
+		log.Printf("[updater] launching updated node binary: %s", targetExe)
+		if err := updater.RestartSelf(targetExe, os.Args[1:]); err != nil {
+			log.Printf("[updater] restart failed: %v", err)
+			os.Exit(1)
+		}
+	}
 }
 
 func resolveStr(flagSet bool, flagVal, envVal, fileVal, defVal string) string {
