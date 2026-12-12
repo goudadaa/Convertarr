@@ -205,3 +205,102 @@ func TestScanLibraryMinFileSizeThreshold(t *testing.T) {
 		t.Fatalf("expected forced job to remain pending, got %+v", forcedAfter)
 	}
 }
+
+func TestScanResolutionCapAndCleanupRemux(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open db: %v", err)
+	}
+	defer db.Close()
+
+	repo := database.NewRepository(db)
+	srcDir := t.TempDir()
+
+	for _, name := range []string{"4k_hevc.mkv", "1080p_hevc_truehd.mkv", "1080p_hevc_clean.mkv"} {
+		if err := os.WriteFile(filepath.Join(srcDir, name), make([]byte, 1024), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	lib := &protocol.Library{
+		Name:                 "CapAndClean",
+		SourcePath:           srcDir,
+		OutputMode:           protocol.OutputModeOverwrite,
+		TargetCodec:          protocol.TargetCodecHEVC,
+		MaxOutputHeight:      1080,
+		SkipIfAlreadyHEVC:    true,
+		KeepLanguages:        []string{"eng"},
+		AudioMode:            protocol.AudioModeLosslessOnly,
+		AudioCodec:           protocol.AudioCodecEAC3,
+		CleanupExistingCodec: true,
+		Enabled:              true,
+	}
+	if err := repo.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+
+	sc := NewScanner(repo, nil)
+	sc.probeFn = func(ctx context.Context, path string) (*media.ProbeSummary, error) {
+		switch filepath.Base(path) {
+		case "4k_hevc.mkv":
+			return &media.ProbeSummary{
+				VideoCodec:  "hevc",
+				VideoHeight: 2160,
+				DurationSec: 120,
+				Raw: media.FFprobeOutput{
+					Streams: []media.FFprobeStream{
+						{Index: 0, CodecType: "video", CodecName: "hevc", Height: 2160},
+						{Index: 1, CodecType: "audio", CodecName: "aac", Channels: 2, Tags: map[string]string{"language": "eng"}},
+					},
+				},
+			}, nil
+		case "1080p_hevc_truehd.mkv":
+			return &media.ProbeSummary{
+				VideoCodec:  "hevc",
+				VideoHeight: 1080,
+				DurationSec: 120,
+				Raw: media.FFprobeOutput{
+					Streams: []media.FFprobeStream{
+						{Index: 0, CodecType: "video", CodecName: "hevc", Height: 1080},
+						{Index: 1, CodecType: "audio", CodecName: "truehd", Channels: 8, Tags: map[string]string{"language": "eng"}},
+					},
+				},
+			}, nil
+		default:
+			return &media.ProbeSummary{
+				VideoCodec:  "hevc",
+				VideoHeight: 1080,
+				DurationSec: 120,
+				Raw: media.FFprobeOutput{
+					Streams: []media.FFprobeStream{
+						{Index: 0, CodecType: "video", CodecName: "hevc", Height: 1080},
+						{Index: 1, CodecType: "audio", CodecName: "eac3", Channels: 6, Tags: map[string]string{"language": "eng"}},
+					},
+				},
+			}, nil
+		}
+	}
+
+	ev, err := sc.ScanLibrary(context.Background(), lib.ID)
+	if err != nil {
+		t.Fatalf("ScanLibrary: %v", err)
+	}
+	if ev.Scanned != 3 || ev.Queued != 2 || ev.Skipped != 1 {
+		t.Fatalf("unexpected scan summary: %+v", ev)
+	}
+
+	j4k, _ := repo.GetJobByLibraryAndPath(lib.ID, "4k_hevc.mkv")
+	if j4k.Status != protocol.JobStatusPending || j4k.StreamMap.VideoCopy {
+		t.Fatalf("expected 4k_hevc queued for full downscale transcode (VideoCopy=false), got %+v", j4k)
+	}
+
+	jTrueHD, _ := repo.GetJobByLibraryAndPath(lib.ID, "1080p_hevc_truehd.mkv")
+	if jTrueHD.Status != protocol.JobStatusPending || !jTrueHD.StreamMap.VideoCopy {
+		t.Fatalf("expected 1080p_hevc_truehd queued with VideoCopy=true, got %+v", jTrueHD)
+	}
+
+	jClean, _ := repo.GetJobByLibraryAndPath(lib.ID, "1080p_hevc_clean.mkv")
+	if jClean.Status != protocol.JobStatusSkipped {
+		t.Fatalf("expected 1080p_hevc_clean skipped, got %+v", jClean)
+	}
+}

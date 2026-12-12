@@ -18,6 +18,25 @@ const (
 	QualityHighFidelity QualityTier = "high_fidelity"
 	QualityBalanced     QualityTier = "balanced"
 	QualityCompact      QualityTier = "compact"
+	QualityCustom       QualityTier = "custom"
+)
+
+// AudioMode defines how audio streams are processed during transcoding or cleanup.
+type AudioMode string
+
+const (
+	AudioModeCopy         AudioMode = "copy"
+	AudioModeLosslessOnly AudioMode = "lossless_only"
+	AudioModeConvertAll   AudioMode = "convert_all"
+)
+
+// AudioCodec defines the target codec when audio streams are transcoded.
+type AudioCodec string
+
+const (
+	AudioCodecEAC3 AudioCodec = "eac3"
+	AudioCodecAAC  AudioCodec = "aac"
+	AudioCodecOpus AudioCodec = "opus"
 )
 
 // TargetCodec defines the target output video codec for a library.
@@ -105,6 +124,15 @@ type PathMapping struct {
 	NodePrefix       string `json:"node_prefix"`
 }
 
+// AudioStream describes a retained audio stream and its source format.
+type AudioStream struct {
+	Index    int    `json:"index"`
+	Codec    string `json:"codec"`
+	Channels int    `json:"channels"`
+	Language string `json:"language"`
+	Default  bool   `json:"default"`
+}
+
 // SubtitleStream describes a retained subtitle stream and its codec.
 type SubtitleStream struct {
 	Index    int    `json:"index"`
@@ -115,40 +143,52 @@ type SubtitleStream struct {
 
 // StreamMap holds the selected streams and source color metadata for FFmpeg.
 type StreamMap struct {
-	VideoIndex     int              `json:"video_index"`
-	VideoCodec     string           `json:"video_codec"`
-	PixFmt         string           `json:"pix_fmt"`
-	Is10Bit        bool             `json:"is_10bit"`
-	ColorPrimaries string           `json:"color_primaries,omitempty"`
-	ColorTRC       string           `json:"color_trc,omitempty"`
-	ColorSpace     string           `json:"color_space,omitempty"`
-	ColorRange     string           `json:"color_range,omitempty"`
-	AudioIndices   []int            `json:"audio_indices"`
-	Subtitles      []SubtitleStream `json:"subtitles"`
+	VideoIndex        int              `json:"video_index"`
+	VideoCodec        string           `json:"video_codec"`
+	VideoHeight       int              `json:"video_height,omitempty"`
+	PixFmt            string           `json:"pix_fmt"`
+	Is10Bit           bool             `json:"is_10bit"`
+	ColorPrimaries    string           `json:"color_primaries,omitempty"`
+	ColorTRC          string           `json:"color_trc,omitempty"`
+	ColorSpace        string           `json:"color_space,omitempty"`
+	ColorRange        string           `json:"color_range,omitempty"`
+	AudioIndices      []int            `json:"audio_indices"`
+	AudioStreams      []AudioStream    `json:"audio_streams,omitempty"`
+	Subtitles         []SubtitleStream `json:"subtitles"`
+	VideoCopy         bool             `json:"video_copy,omitempty"`
+	DroppedAudioCount int              `json:"dropped_audio_count,omitempty"`
+	DroppedSubCount   int              `json:"dropped_sub_count,omitempty"`
 }
 
 // Library represents a watched media directory and its transcode policy.
 type Library struct {
-	ID                 int64           `json:"id"`
-	Name               string          `json:"name"`
-	SourcePath         string          `json:"source_path"`
-	OutputMode         OutputMode      `json:"output_mode"`
-	DestinationPath    string          `json:"destination_path"`
-	ArchivePath        string          `json:"archive_path"`
-	TargetCodec        TargetCodec     `json:"target_codec"`
-	Priority           LibraryPriority `json:"priority"`
-	SkipIfAlreadyHEVC  bool            `json:"skip_if_already_hevc"`
-	MinBitrateKbps     int             `json:"min_bitrate_kbps"`
-	MinFileSizeMB      int             `json:"min_file_size_mb"`
-	MinSavingsPercent  float64         `json:"min_savings_percent"`
-	QualityTier        QualityTier     `json:"quality_tier"`
-	KeepLanguages      []string        `json:"keep_languages"`
-	KeepDefaultAudio   bool            `json:"keep_default_audio"`
-	KeepForcedSubs     bool            `json:"keep_forced_subs"`
-	ExtraFFmpegArgs    string          `json:"extra_ffmpeg_args"`
-	Enabled            bool            `json:"enabled"`
-	CreatedAt          time.Time       `json:"created_at"`
-	UpdatedAt          time.Time       `json:"updated_at"`
+	ID                   int64           `json:"id"`
+	Name                 string          `json:"name"`
+	SourcePath           string          `json:"source_path"`
+	OutputMode           OutputMode      `json:"output_mode"`
+	DestinationPath      string          `json:"destination_path"`
+	ArchivePath          string          `json:"archive_path"`
+	TargetCodec          TargetCodec     `json:"target_codec"`
+	Priority             LibraryPriority `json:"priority"`
+	MaxOutputHeight      int             `json:"max_output_height"`
+	SkipIfAlreadyHEVC    bool            `json:"skip_if_already_hevc"`
+	MinBitrateKbps       int             `json:"min_bitrate_kbps"`
+	MinFileSizeMB        int             `json:"min_file_size_mb"`
+	MinSavingsPercent    float64         `json:"min_savings_percent"`
+	QualityTier          QualityTier     `json:"quality_tier"`
+	CustomQuality        int             `json:"custom_quality"`
+	CustomSpeed          int             `json:"custom_speed"`
+	KeepLanguages        []string        `json:"keep_languages"`
+	KeepDefaultAudio     bool            `json:"keep_default_audio"`
+	KeepForcedSubs       bool            `json:"keep_forced_subs"`
+	AudioMode            AudioMode       `json:"audio_mode"`
+	AudioCodec           AudioCodec      `json:"audio_codec"`
+	AudioDownmixStereo   bool            `json:"audio_downmix_stereo"`
+	CleanupExistingCodec bool            `json:"cleanup_existing_codec"`
+	ExtraFFmpegArgs      string          `json:"extra_ffmpeg_args"`
+	Enabled              bool            `json:"enabled"`
+	CreatedAt            time.Time       `json:"created_at"`
+	UpdatedAt            time.Time       `json:"updated_at"`
 }
 
 // Job represents a single media file transcode record.
@@ -228,13 +268,19 @@ type ClaimRequest struct {
 
 // ClaimResponse returns the claimed job and the library encoding settings needed to process it.
 type ClaimResponse struct {
-	Job               Job         `json:"job"`
-	SourceFullPath    string      `json:"source_full_path"`
-	Encoder           string      `json:"encoder,omitempty"`
-	TargetCodec       TargetCodec `json:"target_codec,omitempty"`
-	QualityTier       QualityTier `json:"quality_tier"`
-	MinSavingsPercent float64     `json:"min_savings_percent"`
-	ExtraFFmpegArgs   string      `json:"extra_ffmpeg_args"`
+	Job                Job         `json:"job"`
+	SourceFullPath     string      `json:"source_full_path"`
+	Encoder            string      `json:"encoder,omitempty"`
+	TargetCodec        TargetCodec `json:"target_codec,omitempty"`
+	MaxOutputHeight    int         `json:"max_output_height,omitempty"`
+	QualityTier        QualityTier `json:"quality_tier"`
+	CustomQuality      int         `json:"custom_quality,omitempty"`
+	CustomSpeed        int         `json:"custom_speed,omitempty"`
+	AudioMode          AudioMode   `json:"audio_mode,omitempty"`
+	AudioCodec         AudioCodec  `json:"audio_codec,omitempty"`
+	AudioDownmixStereo bool        `json:"audio_downmix_stereo,omitempty"`
+	MinSavingsPercent  float64     `json:"min_savings_percent"`
+	ExtraFFmpegArgs    string      `json:"extra_ffmpeg_args"`
 }
 
 // SkipReport is sent by a worker node when post-encode verification skips committing.

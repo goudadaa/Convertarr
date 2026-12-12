@@ -227,7 +227,10 @@ func (s *Scanner) processFile(
 			recheckMinSize := existing.Status == protocol.JobStatusSkipped &&
 				existing.SkipReason == skipReasonBelowMinSize &&
 				(minBytes == 0 || size >= minBytes)
-			if !recheckMinSize && existing.SourceSizeBytes == size && existing.SourceMtime == mtime && !existing.ForceEncode {
+			recheckCap := existing.Status == protocol.JobStatusSkipped &&
+				(existing.SkipReason == "Already HEVC/AV1" || existing.SkipReason == "Already AV1") &&
+				lib.MaxOutputHeight > 0 && existing.VideoHeight > lib.MaxOutputHeight+16
+			if !recheckMinSize && !recheckCap && existing.SourceSizeBytes == size && existing.SourceMtime == mtime && !existing.ForceEncode {
 				return false, false
 			}
 		}
@@ -270,24 +273,15 @@ func (s *Scanner) processFile(
 		ForceEncode:        forceEncode,
 	}
 
-	if !forceEncode && lib.SkipIfAlreadyHEVC {
-		var skipCodecReason string
-		if lib.TargetCodec == protocol.TargetCodecAV1 {
-			if probe.VideoCodec == "av1" {
-				skipCodecReason = "Already AV1"
-			}
-		} else if probe.VideoCodec == "hevc" || probe.VideoCodec == "h265" || probe.VideoCodec == "av1" {
-			skipCodecReason = "Already HEVC/AV1"
+	sm, err := media.BuildStreamMap(probe, lib.KeepLanguages, lib.KeepDefaultAudio, lib.KeepForcedSubs)
+	if err != nil {
+		job.Status = protocol.JobStatusSkipped
+		job.SkipReason = err.Error()
+		saved, err := s.repo.UpsertScannedJob(job)
+		if err == nil && s.emitter != nil {
+			s.emitter.EmitJobUpdate(saved)
 		}
-		if skipCodecReason != "" {
-			job.Status = protocol.JobStatusSkipped
-			job.SkipReason = skipCodecReason
-			saved, err := s.repo.UpsertScannedJob(job)
-			if err == nil && s.emitter != nil {
-				s.emitter.EmitJobUpdate(saved)
-			}
-			return false, true
-		}
+		return false, true
 	}
 
 	if !forceEncode && minBytes > 0 && size < minBytes {
@@ -310,15 +304,38 @@ func (s *Scanner) processFile(
 		return false, true
 	}
 
-	sm, err := media.BuildStreamMap(probe, lib.KeepLanguages, lib.KeepDefaultAudio, lib.KeepForcedSubs)
-	if err != nil {
-		job.Status = protocol.JobStatusSkipped
-		job.SkipReason = err.Error()
-		saved, err := s.repo.UpsertScannedJob(job)
-		if err == nil && s.emitter != nil {
-			s.emitter.EmitJobUpdate(saved)
+	if !forceEncode && lib.SkipIfAlreadyHEVC {
+		var alreadyTarget bool
+		var skipCodecReason string
+		if lib.TargetCodec == protocol.TargetCodecAV1 {
+			if probe.VideoCodec == "av1" {
+				alreadyTarget = true
+				skipCodecReason = "Already AV1"
+			}
+		} else if probe.VideoCodec == "hevc" || probe.VideoCodec == "h265" || probe.VideoCodec == "av1" {
+			alreadyTarget = true
+			skipCodecReason = "Already HEVC/AV1"
 		}
-		return false, true
+
+		if alreadyTarget {
+			needsDownscale := lib.MaxOutputHeight > 0 && probe.VideoHeight > lib.MaxOutputHeight+16
+			needsCleanup := lib.CleanupExistingCodec && (sm.DroppedAudioCount > 0 || sm.DroppedSubCount > 0 ||
+				media.AudioNeedsTranscode(sm.AudioStreams, lib.AudioMode, lib.AudioCodec, lib.AudioDownmixStereo))
+
+			if !needsDownscale && !needsCleanup {
+				job.StreamMap = sm
+				job.Status = protocol.JobStatusSkipped
+				job.SkipReason = skipCodecReason
+				saved, err := s.repo.UpsertScannedJob(job)
+				if err == nil && s.emitter != nil {
+					s.emitter.EmitJobUpdate(saved)
+				}
+				return false, true
+			}
+			if !needsDownscale && needsCleanup {
+				sm.VideoCopy = true
+			}
+		}
 	}
 
 	job.StreamMap = sm

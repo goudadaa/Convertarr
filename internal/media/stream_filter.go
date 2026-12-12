@@ -24,9 +24,12 @@ func BuildStreamMap(probe *ProbeSummary, keepLanguages []string, keepDefaultAudi
 
 	var sm protocol.StreamMap
 	foundVideo := false
-	firstAudioIdx := -1
+	var firstAudio *FFprobeStream
+	totalAudio := 0
+	totalSubs := 0
 
-	for _, s := range probe.Raw.Streams {
+	for i := range probe.Raw.Streams {
+		s := &probe.Raw.Streams[i]
 		switch s.CodecType {
 		case "video":
 			if s.Disposition.AttachedPic == 1 {
@@ -36,8 +39,9 @@ func BuildStreamMap(probe *ProbeSummary, keepLanguages []string, keepDefaultAudi
 				foundVideo = true
 				sm.VideoIndex = s.Index
 				sm.VideoCodec = strings.ToLower(s.CodecName)
+				sm.VideoHeight = s.Height
 				sm.PixFmt = strings.ToLower(s.PixFmt)
-				sm.Is10Bit = is10BitStream(s)
+				sm.Is10Bit = is10BitStream(*s)
 				sm.ColorPrimaries = cleanColorTag(s.ColorPrimaries)
 				sm.ColorTRC = cleanColorTag(s.ColorTransfer)
 				sm.ColorSpace = cleanColorTag(s.ColorSpace)
@@ -45,17 +49,26 @@ func BuildStreamMap(probe *ProbeSummary, keepLanguages []string, keepDefaultAudi
 			}
 
 		case "audio":
-			if firstAudioIdx == -1 {
-				firstAudioIdx = s.Index
+			totalAudio++
+			if firstAudio == nil {
+				firstAudio = s
 			}
 			lang := streamLanguage(s.Tags)
 			_, langMatch := langSet[lang]
 			defaultMatch := keepDefaultAudio && s.Disposition.Default == 1
 			if langMatch || defaultMatch {
 				sm.AudioIndices = append(sm.AudioIndices, s.Index)
+				sm.AudioStreams = append(sm.AudioStreams, protocol.AudioStream{
+					Index:    s.Index,
+					Codec:    strings.ToLower(s.CodecName),
+					Channels: s.Channels,
+					Language: lang,
+					Default:  s.Disposition.Default == 1,
+				})
 			}
 
 		case "subtitle":
+			totalSubs++
 			lang := streamLanguage(s.Tags)
 			_, langMatch := langSet[lang]
 			forcedMatch := keepForcedSubs && s.Disposition.Forced == 1
@@ -75,11 +88,75 @@ func BuildStreamMap(probe *ProbeSummary, keepLanguages []string, keepDefaultAudi
 	}
 
 	// Fallback: never strip all audio if the source has audio.
-	if len(sm.AudioIndices) == 0 && firstAudioIdx != -1 {
-		sm.AudioIndices = []int{firstAudioIdx}
+	if len(sm.AudioIndices) == 0 && firstAudio != nil {
+		sm.AudioIndices = []int{firstAudio.Index}
+		sm.AudioStreams = []protocol.AudioStream{{
+			Index:    firstAudio.Index,
+			Codec:    strings.ToLower(firstAudio.CodecName),
+			Channels: firstAudio.Channels,
+			Language: streamLanguage(firstAudio.Tags),
+			Default:  firstAudio.Disposition.Default == 1,
+		}}
 	}
 
+	sm.DroppedAudioCount = max(0, totalAudio-len(sm.AudioStreams))
+	sm.DroppedSubCount = max(0, totalSubs-len(sm.Subtitles))
 	return sm, nil
+}
+
+// IsLosslessAudioCodec reports whether codec is an uncompressed or lossless audio format
+// typically targeted for space savings or broader player compatibility.
+func IsLosslessAudioCodec(codec string) bool {
+	c := strings.ToLower(strings.TrimSpace(codec))
+	if strings.HasPrefix(c, "pcm_") {
+		return true
+	}
+	switch c {
+	case "truehd", "dts", "dca", "flac", "alac", "mlp":
+		return true
+	default:
+		return false
+	}
+}
+
+func matchesTargetAudioCodec(src string, target protocol.AudioCodec) bool {
+	c := strings.ToLower(strings.TrimSpace(src))
+	switch target {
+	case protocol.AudioCodecOpus:
+		return c == "opus"
+	case protocol.AudioCodecAAC:
+		return c == "aac"
+	default:
+		return c == "eac3"
+	}
+}
+
+// ShouldTranscodeAudioStream decides whether an individual audio stream requires re-encoding.
+func ShouldTranscodeAudioStream(a protocol.AudioStream, mode protocol.AudioMode, targetCodec protocol.AudioCodec, downmix bool) bool {
+	switch mode {
+	case protocol.AudioModeLosslessOnly:
+		return IsLosslessAudioCodec(a.Codec)
+	case protocol.AudioModeConvertAll:
+		if targetCodec == "" {
+			targetCodec = protocol.AudioCodecEAC3
+		}
+		return !matchesTargetAudioCodec(a.Codec, targetCodec) || (downmix && a.Channels > 2)
+	default:
+		return false
+	}
+}
+
+// AudioNeedsTranscode reports whether any kept audio stream will be re-encoded under the given policy.
+func AudioNeedsTranscode(streams []protocol.AudioStream, mode protocol.AudioMode, targetCodec protocol.AudioCodec, downmix bool) bool {
+	if mode == "" || mode == protocol.AudioModeCopy || len(streams) == 0 {
+		return false
+	}
+	for _, a := range streams {
+		if ShouldTranscodeAudioStream(a, mode, targetCodec, downmix) {
+			return true
+		}
+	}
+	return false
 }
 
 func is10BitStream(s FFprobeStream) bool {

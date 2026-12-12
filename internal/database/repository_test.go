@@ -386,4 +386,32 @@ func TestLegacySchemaMigration(t *testing.T) {
 	if err != nil || len(libs) != 1 || libs[0].TargetCodec != protocol.TargetCodecHEVC || libs[0].Priority != protocol.PriorityNormal {
 		t.Fatalf("unexpected migrated library: %+v err=%v", libs, err)
 	}
+	if libs[0].MaxOutputHeight != 0 || libs[0].CustomQuality != 24 || libs[0].CustomSpeed != 3 ||
+		libs[0].AudioMode != protocol.AudioModeCopy || libs[0].AudioCodec != protocol.AudioCodecEAC3 {
+		t.Fatalf("unexpected migrated wizard defaults: %+v", libs[0])
+	}
+
+	// Verify VideoCopy job claims with encoder="copy" even on an HEVC-only node for an AV1 library
+	av1Lib := &protocol.Library{
+		Name:        "AV1Cleanup",
+		SourcePath:  "/media/av1",
+		OutputMode:  protocol.OutputModeOverwrite,
+		TargetCodec: protocol.TargetCodecAV1,
+		Enabled:     true,
+	}
+	if err := repo.CreateLibrary(av1Lib); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID:    av1Lib.ID,
+		RelativePath: "remux_only.mkv",
+		StreamMap:    protocol.StreamMap{VideoIndex: 0, VideoCopy: true},
+		Status:       protocol.JobStatusPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claimed, _, enc, err := repo.ClaimNextPendingJob("hevc-only-node", []string{"hevc_qsv"}, 0, 0, nil, protocol.NodeRoutingRules{})
+	if err != nil || enc != "copy" || !claimed.StreamMap.VideoCopy {
+		t.Fatalf("expected VideoCopy job to claim with encoder='copy', got job=%+v enc=%q err=%v", claimed, enc, err)
+	}
 }

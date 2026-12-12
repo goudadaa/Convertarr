@@ -43,6 +43,7 @@ type FFprobeStream struct {
 	CodecType        string             `json:"codec_type"`
 	Width            int                `json:"width"`
 	Height           int                `json:"height"`
+	Channels         int                `json:"channels"`
 	PixFmt           string             `json:"pix_fmt"`
 	BitsPerRawSample string             `json:"bits_per_raw_sample"`
 	ColorPrimaries   string             `json:"color_primaries"`

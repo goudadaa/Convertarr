@@ -725,13 +725,19 @@ func (s *Server) handleClaimJob(w http.ResponseWriter, r *http.Request) {
 	s.hub.EmitStatsUpdate()
 
 	writeJSON(w, http.StatusOK, protocol.ClaimResponse{
-		Job:               *job,
-		SourceFullPath:    sourceFullPath,
-		Encoder:           selectedEnc,
-		TargetCodec:       lib.TargetCodec,
-		QualityTier:       lib.QualityTier,
-		MinSavingsPercent: lib.MinSavingsPercent,
-		ExtraFFmpegArgs:   lib.ExtraFFmpegArgs,
+		Job:                *job,
+		SourceFullPath:     sourceFullPath,
+		Encoder:            selectedEnc,
+		TargetCodec:        lib.TargetCodec,
+		MaxOutputHeight:    lib.MaxOutputHeight,
+		QualityTier:        lib.QualityTier,
+		CustomQuality:      lib.CustomQuality,
+		CustomSpeed:        lib.CustomSpeed,
+		AudioMode:          lib.AudioMode,
+		AudioCodec:         lib.AudioCodec,
+		AudioDownmixStereo: lib.AudioDownmixStereo,
+		MinSavingsPercent:  lib.MinSavingsPercent,
+		ExtraFFmpegArgs:    lib.ExtraFFmpegArgs,
 	})
 }
 
@@ -959,12 +965,41 @@ func validateLibraryInput(lib *protocol.Library) error {
 		return errors.New("invalid priority")
 	}
 	switch lib.QualityTier {
-	case "", protocol.QualityBalanced, protocol.QualityHighFidelity, protocol.QualityCompact:
+	case "", protocol.QualityBalanced, protocol.QualityHighFidelity, protocol.QualityCompact, protocol.QualityCustom:
 		if lib.QualityTier == "" {
 			lib.QualityTier = protocol.QualityBalanced
 		}
 	default:
 		return errors.New("invalid quality_tier")
+	}
+	switch lib.AudioMode {
+	case "", protocol.AudioModeCopy, protocol.AudioModeLosslessOnly, protocol.AudioModeConvertAll:
+		if lib.AudioMode == "" {
+			lib.AudioMode = protocol.AudioModeCopy
+		}
+	default:
+		return errors.New("invalid audio_mode")
+	}
+	switch lib.AudioCodec {
+	case "", protocol.AudioCodecEAC3, protocol.AudioCodecAAC, protocol.AudioCodecOpus:
+		if lib.AudioCodec == "" {
+			lib.AudioCodec = protocol.AudioCodecEAC3
+		}
+	default:
+		return errors.New("invalid audio_codec")
+	}
+	if lib.MaxOutputHeight < 0 {
+		lib.MaxOutputHeight = 0
+	}
+	if lib.CustomQuality == 0 {
+		lib.CustomQuality = 24
+	} else if lib.CustomQuality < 16 || lib.CustomQuality > 38 {
+		return errors.New("custom_quality must be between 16 and 38")
+	}
+	if lib.CustomSpeed == 0 {
+		lib.CustomSpeed = 3
+	} else if lib.CustomSpeed < 1 || lib.CustomSpeed > 5 {
+		return errors.New("custom_speed must be between 1 and 5")
 	}
 	if lib.MinBitrateKbps < 0 {
 		lib.MinBitrateKbps = 0

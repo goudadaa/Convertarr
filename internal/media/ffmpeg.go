@@ -18,6 +18,20 @@ type ProgressState struct {
 	ETASec    int
 }
 
+// EncodeOptions carries resolved video, quality, resolution, and audio options for FFmpeg.
+type EncodeOptions struct {
+	Encoder            string
+	Tier               protocol.QualityTier
+	CustomQuality      int
+	CustomSpeed        int
+	MaxOutputHeight    int
+	AudioMode          protocol.AudioMode
+	AudioCodec         protocol.AudioCodec
+	AudioDownmixStereo bool
+	ExtraArgs          string
+	QSVDevice          string
+}
+
 // BuildEncodeArgs builds the exact FFmpeg argument list for transcoding a job into MKV.
 func BuildEncodeArgs(
 	inputPath string,
@@ -40,17 +54,41 @@ func BuildEncodeArgsWithDevice(
 	extraArgs string,
 	qsvDevice string,
 ) ([]string, error) {
+	return BuildEncodeArgsWithOptions(inputPath, outputPath, sm, EncodeOptions{
+		Encoder:   encoder,
+		Tier:      tier,
+		ExtraArgs: extraArgs,
+		QSVDevice: qsvDevice,
+	})
+}
+
+// BuildEncodeArgsWithOptions builds the FFmpeg CLI arguments for transcoding, scaling,
+// custom quality/speed sliders, and stream cleanup/audio conversion.
+func BuildEncodeArgsWithOptions(
+	inputPath string,
+	outputPath string,
+	sm protocol.StreamMap,
+	opts EncodeOptions,
+) ([]string, error) {
+	encoder := opts.Encoder
 	if encoder == "" {
-		encoder = "libx265"
+		if sm.VideoCopy {
+			encoder = "copy"
+		} else {
+			encoder = "libx265"
+		}
 	}
+	tier := opts.Tier
 	if tier == "" {
 		tier = protocol.QualityBalanced
 	}
+	videoCopy := sm.VideoCopy || strings.EqualFold(encoder, "copy")
+	isQSV := !videoCopy && (encoder == "hevc_qsv" || encoder == "av1_qsv")
 
 	args := []string{"-hide_banner"}
-	if (encoder == "hevc_qsv" || encoder == "av1_qsv") && qsvDevice != "" {
+	if isQSV && opts.QSVDevice != "" {
 		args = append(args,
-			"-init_hw_device", "qsv=hw:"+qsvDevice,
+			"-init_hw_device", "qsv=hw:"+opts.QSVDevice,
 			"-filter_hw_device", "hw",
 		)
 	}
@@ -59,8 +97,14 @@ func BuildEncodeArgsWithDevice(
 		"-map", fmt.Sprintf("0:%d", sm.VideoIndex),
 	)
 
-	for _, aIdx := range sm.AudioIndices {
-		args = append(args, "-map", fmt.Sprintf("0:%d", aIdx))
+	if len(sm.AudioStreams) > 0 {
+		for _, a := range sm.AudioStreams {
+			args = append(args, "-map", fmt.Sprintf("0:%d", a.Index))
+		}
+	} else {
+		for _, aIdx := range sm.AudioIndices {
+			args = append(args, "-map", fmt.Sprintf("0:%d", aIdx))
+		}
 	}
 	for _, s := range sm.Subtitles {
 		args = append(args, "-map", fmt.Sprintf("0:%d", s.Index))
@@ -68,26 +112,62 @@ func BuildEncodeArgsWithDevice(
 
 	args = append(args, "-map_metadata", "0", "-map_chapters", "0")
 
-	encArgs, err := encoderPresetArgs(encoder, tier, sm.Is10Bit, qsvDevice)
-	if err != nil {
-		return nil, err
-	}
-	args = append(args, encArgs...)
+	if videoCopy {
+		args = append(args, "-c:v", "copy")
+	} else {
+		var vfParts []string
+		if opts.MaxOutputHeight > 0 && (sm.VideoHeight == 0 || sm.VideoHeight > opts.MaxOutputHeight+16) {
+			vfParts = append(vfParts, fmt.Sprintf("scale=-2:'min(ih,%d)'", opts.MaxOutputHeight))
+		}
+		if isQSV && opts.QSVDevice != "" {
+			if sm.Is10Bit {
+				vfParts = append(vfParts, "format=p010le,hwupload=extra_hw_frames=64")
+			} else {
+				vfParts = append(vfParts, "format=nv12,hwupload=extra_hw_frames=64")
+			}
+		}
+		if len(vfParts) > 0 {
+			args = append(args, "-vf", strings.Join(vfParts, ","))
+		}
 
-	if sm.ColorPrimaries != "" {
-		args = append(args, "-color_primaries", sm.ColorPrimaries)
-	}
-	if sm.ColorTRC != "" {
-		args = append(args, "-color_trc", sm.ColorTRC)
-	}
-	if sm.ColorSpace != "" {
-		args = append(args, "-colorspace", sm.ColorSpace)
-	}
-	if sm.ColorRange != "" {
-		args = append(args, "-color_range", sm.ColorRange)
+		encArgs, err := encoderPresetArgs(encoder, tier, opts.CustomQuality, opts.CustomSpeed, sm.Is10Bit, opts.QSVDevice)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, encArgs...)
+
+		if sm.ColorPrimaries != "" {
+			args = append(args, "-color_primaries", sm.ColorPrimaries)
+		}
+		if sm.ColorTRC != "" {
+			args = append(args, "-color_trc", sm.ColorTRC)
+		}
+		if sm.ColorSpace != "" {
+			args = append(args, "-colorspace", sm.ColorSpace)
+		}
+		if sm.ColorRange != "" {
+			args = append(args, "-color_range", sm.ColorRange)
+		}
 	}
 
-	if len(sm.AudioIndices) > 0 {
+	if len(sm.AudioStreams) > 0 && opts.AudioMode != "" && opts.AudioMode != protocol.AudioModeCopy {
+		targetAudioCodec := opts.AudioCodec
+		if targetAudioCodec == "" {
+			targetAudioCodec = protocol.AudioCodecEAC3
+		}
+		for i, a := range sm.AudioStreams {
+			if !ShouldTranscodeAudioStream(a, opts.AudioMode, targetAudioCodec, opts.AudioDownmixStereo) {
+				args = append(args, fmt.Sprintf("-c:a:%d", i), "copy")
+				continue
+			}
+			stereo := (opts.AudioDownmixStereo && a.Channels > 2) || (a.Channels > 0 && a.Channels <= 2)
+			lib, bitrate := audioCodecAndBitrate(targetAudioCodec, stereo)
+			args = append(args, fmt.Sprintf("-c:a:%d", i), lib, fmt.Sprintf("-b:a:%d", i), bitrate)
+			if opts.AudioDownmixStereo && a.Channels > 2 {
+				args = append(args, fmt.Sprintf("-ac:a:%d", i), "2")
+			}
+		}
+	} else if len(sm.AudioStreams) > 0 || len(sm.AudioIndices) > 0 {
 		args = append(args, "-c:a", "copy")
 	}
 
@@ -99,8 +179,8 @@ func BuildEncodeArgsWithDevice(
 		}
 	}
 
-	if strings.TrimSpace(extraArgs) != "" {
-		extra, err := SplitArgs(extraArgs)
+	if strings.TrimSpace(opts.ExtraArgs) != "" {
+		extra, err := SplitArgs(opts.ExtraArgs)
 		if err != nil {
 			return nil, fmt.Errorf("parse extra_ffmpeg_args: %w", err)
 		}
@@ -111,17 +191,83 @@ func BuildEncodeArgsWithDevice(
 	return args, nil
 }
 
-func encoderPresetArgs(encoder string, tier protocol.QualityTier, is10Bit bool, qsvDevice string) ([]string, error) {
+func audioCodecAndBitrate(target protocol.AudioCodec, stereo bool) (string, string) {
+	switch target {
+	case protocol.AudioCodecOpus:
+		if stereo {
+			return "libopus", "128k"
+		}
+		return "libopus", "256k"
+	case protocol.AudioCodecAAC:
+		if stereo {
+			return "aac", "192k"
+		}
+		return "aac", "384k"
+	default:
+		if stereo {
+			return "eac3", "256k"
+		}
+		return "eac3", "640k"
+	}
+}
+
+func clampInt(v, minV, maxV int) int {
+	if v < minV {
+		return minV
+	}
+	if v > maxV {
+		return maxV
+	}
+	return v
+}
+
+func customEncoderQualityAndPreset(encoder string, q, s int) (preset string, quality string) {
+	if q == 0 {
+		q = 24
+	}
+	q = clampInt(q, 16, 38)
+	if s == 0 {
+		s = 3
+	}
+	idx := clampInt(s, 1, 5) - 1
+
+	switch encoder {
+	case "hevc_nvenc":
+		presets := [5]string{"p7", "p6", "p5", "p4", "p3"}
+		return presets[idx], strconv.Itoa(clampInt(q+4, 14, 44))
+	case "av1_nvenc":
+		presets := [5]string{"p7", "p6", "p5", "p4", "p3"}
+		return presets[idx], strconv.Itoa(clampInt(q+6, 16, 48))
+	case "hevc_qsv":
+		presets := [5]string{"veryslow", "slower", "medium", "faster", "veryfast"}
+		return presets[idx], strconv.Itoa(clampInt(q+1, 14, 42))
+	case "av1_qsv":
+		presets := [5]string{"veryslow", "slower", "medium", "faster", "veryfast"}
+		return presets[idx], strconv.Itoa(clampInt(q+5, 16, 46))
+	case "libsvtav1":
+		presets := [5]string{"4", "5", "6", "8", "10"}
+		return presets[idx], strconv.Itoa(clampInt(q+6, 16, 48))
+	default: // libx265
+		presets := [5]string{"veryslow", "slow", "medium", "fast", "veryfast"}
+		return presets[idx], strconv.Itoa(q)
+	}
+}
+
+func encoderPresetArgs(encoder string, tier protocol.QualityTier, customQ, customS int, is10Bit bool, qsvDevice string) ([]string, error) {
 	switch encoder {
 	case "hevc_nvenc":
 		var preset, cq string
-		switch tier {
-		case protocol.QualityHighFidelity:
-			preset, cq = "p7", "24"
-		case protocol.QualityCompact:
-			preset, cq = "p5", "32"
-		default:
-			preset, cq = "p6", "28"
+		if tier == protocol.QualityCustom {
+			preset, cq = customEncoderQualityAndPreset(encoder, customQ, customS)
+		} else {
+			switch tier {
+			case protocol.QualityHighFidelity:
+				preset, cq = "p7", "24"
+			case protocol.QualityCompact:
+				preset, cq = "p5", "32"
+			default:
+				preset, cq = "p6", "28"
+			}
 		}
 		args := []string{
 			"-c:v", "hevc_nvenc",
@@ -142,23 +288,19 @@ func encoderPresetArgs(encoder string, tier protocol.QualityTier, is10Bit bool, 
 
 	case "hevc_qsv":
 		var preset, quality string
-		switch tier {
-		case protocol.QualityHighFidelity:
-			preset, quality = "slower", "21"
-		case protocol.QualityCompact:
-			preset, quality = "faster", "29"
-		default:
-			preset, quality = "medium", "25"
-		}
-		var args []string
-		if qsvDevice != "" {
-			if is10Bit {
-				args = append(args, "-vf", "format=p010le,hwupload=extra_hw_frames=64")
-			} else {
-				args = append(args, "-vf", "format=nv12,hwupload=extra_hw_frames=64")
+		if tier == protocol.QualityCustom {
+			preset, quality = customEncoderQualityAndPreset(encoder, customQ, customS)
+		} else {
+			switch tier {
+			case protocol.QualityHighFidelity:
+				preset, quality = "slower", "21"
+			case protocol.QualityCompact:
+				preset, quality = "faster", "29"
+			default:
+				preset, quality = "medium", "25"
 			}
 		}
-		args = append(args, "-c:v", "hevc_qsv", "-preset", preset, "-global_quality", quality)
+		args := []string{"-c:v", "hevc_qsv", "-preset", preset, "-global_quality", quality}
 		if is10Bit {
 			if qsvDevice == "" {
 				args = append(args, "-pix_fmt", "p010le")
@@ -169,13 +311,17 @@ func encoderPresetArgs(encoder string, tier protocol.QualityTier, is10Bit bool, 
 
 	case "libx265":
 		var preset, crf string
-		switch tier {
-		case protocol.QualityHighFidelity:
-			preset, crf = "slow", "20"
-		case protocol.QualityCompact:
-			preset, crf = "medium", "28"
-		default:
-			preset, crf = "slow", "24"
+		if tier == protocol.QualityCustom {
+			preset, crf = customEncoderQualityAndPreset(encoder, customQ, customS)
+		} else {
+			switch tier {
+			case protocol.QualityHighFidelity:
+				preset, crf = "slow", "20"
+			case protocol.QualityCompact:
+				preset, crf = "medium", "28"
+			default:
+				preset, crf = "slow", "24"
+			}
 		}
 		args := []string{"-c:v", "libx265", "-preset", preset, "-crf", crf}
 		if is10Bit {
@@ -185,13 +331,17 @@ func encoderPresetArgs(encoder string, tier protocol.QualityTier, is10Bit bool, 
 
 	case "av1_nvenc":
 		var preset, cq string
-		switch tier {
-		case protocol.QualityHighFidelity:
-			preset, cq = "p7", "26"
-		case protocol.QualityCompact:
-			preset, cq = "p5", "35"
-		default:
-			preset, cq = "p6", "30"
+		if tier == protocol.QualityCustom {
+			preset, cq = customEncoderQualityAndPreset(encoder, customQ, customS)
+		} else {
+			switch tier {
+			case protocol.QualityHighFidelity:
+				preset, cq = "p7", "26"
+			case protocol.QualityCompact:
+				preset, cq = "p5", "35"
+			default:
+				preset, cq = "p6", "30"
+			}
 		}
 		args := []string{
 			"-c:v", "av1_nvenc",
@@ -211,23 +361,19 @@ func encoderPresetArgs(encoder string, tier protocol.QualityTier, is10Bit bool, 
 
 	case "av1_qsv":
 		var preset, quality string
-		switch tier {
-		case protocol.QualityHighFidelity:
-			preset, quality = "slower", "24"
-		case protocol.QualityCompact:
-			preset, quality = "faster", "34"
-		default:
-			preset, quality = "medium", "29"
-		}
-		var args []string
-		if qsvDevice != "" {
-			if is10Bit {
-				args = append(args, "-vf", "format=p010le,hwupload=extra_hw_frames=64")
-			} else {
-				args = append(args, "-vf", "format=nv12,hwupload=extra_hw_frames=64")
+		if tier == protocol.QualityCustom {
+			preset, quality = customEncoderQualityAndPreset(encoder, customQ, customS)
+		} else {
+			switch tier {
+			case protocol.QualityHighFidelity:
+				preset, quality = "slower", "24"
+			case protocol.QualityCompact:
+				preset, quality = "faster", "34"
+			default:
+				preset, quality = "medium", "29"
 			}
 		}
-		args = append(args, "-c:v", "av1_qsv", "-preset", preset, "-global_quality", quality)
+		args := []string{"-c:v", "av1_qsv", "-preset", preset, "-global_quality", quality}
 		if is10Bit && qsvDevice == "" {
 			args = append(args, "-pix_fmt", "p010le")
 		}
@@ -235,13 +381,17 @@ func encoderPresetArgs(encoder string, tier protocol.QualityTier, is10Bit bool, 
 
 	case "libsvtav1":
 		var preset, crf string
-		switch tier {
-		case protocol.QualityHighFidelity:
-			preset, crf = "4", "26"
-		case protocol.QualityCompact:
-			preset, crf = "8", "35"
-		default:
-			preset, crf = "6", "30"
+		if tier == protocol.QualityCustom {
+			preset, crf = customEncoderQualityAndPreset(encoder, customQ, customS)
+		} else {
+			switch tier {
+			case protocol.QualityHighFidelity:
+				preset, crf = "4", "26"
+			case protocol.QualityCompact:
+				preset, crf = "8", "35"
+			default:
+				preset, crf = "6", "30"
+			}
 		}
 		args := []string{"-c:v", "libsvtav1", "-preset", preset, "-crf", crf}
 		if is10Bit {

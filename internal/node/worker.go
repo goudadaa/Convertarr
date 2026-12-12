@@ -957,7 +957,18 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 	outputPath := filepath.Join(scratchJobDir, "output.mkv")
 
 	// 2. Encode with FFmpeg
-	args, err := media.BuildEncodeArgs(inputPath, outputPath, encoder, claim.QualityTier, claim.Job.StreamMap, claim.ExtraFFmpegArgs)
+	args, err := media.BuildEncodeArgsWithOptions(inputPath, outputPath, claim.Job.StreamMap, media.EncodeOptions{
+		Encoder:            encoder,
+		Tier:               claim.QualityTier,
+		CustomQuality:      claim.CustomQuality,
+		CustomSpeed:        claim.CustomSpeed,
+		MaxOutputHeight:    claim.MaxOutputHeight,
+		AudioMode:          claim.AudioMode,
+		AudioCodec:         claim.AudioCodec,
+		AudioDownmixStereo: claim.AudioDownmixStereo,
+		ExtraArgs:          claim.ExtraFFmpegArgs,
+		QSVDevice:          media.DetectDRIRenderDevice(),
+	})
 	if err != nil {
 		w.reportFail(jobID, "build ffmpeg args: "+err.Error())
 		return
@@ -987,7 +998,14 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 		w.reportFail(jobID, "stat output.mkv: "+err.Error())
 		return
 	}
-	if claim.Job.SourceSizeBytes > 0 && claim.MinSavingsPercent > 0 {
+	if claim.Job.StreamMap.VideoCopy {
+		if claim.Job.SourceSizeBytes > 0 && outInfo.Size() > claim.Job.SourceSizeBytes {
+			reason := "Cleaned output larger than source"
+			log.Printf("[node %s] job %d skipped: %s", w.cfg.Name, jobID, reason)
+			w.reportSkip(jobID, reason)
+			return
+		}
+	} else if claim.Job.SourceSizeBytes > 0 && claim.MinSavingsPercent > 0 {
 		savings := (1.0 - (float64(outInfo.Size()) / float64(claim.Job.SourceSizeBytes))) * 100.0
 		if savings < claim.MinSavingsPercent {
 			reason := fmt.Sprintf("Savings below threshold: %.1f%%", savings)

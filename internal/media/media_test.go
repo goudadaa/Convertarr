@@ -184,6 +184,117 @@ func TestBuildEncodeArgs(t *testing.T) {
 	}
 }
 
+func TestResolutionScalingCustomSlidersAudioAndVideoCopy(t *testing.T) {
+	sm4K := protocol.StreamMap{
+		VideoIndex:  0,
+		VideoHeight: 2160,
+		Is10Bit:     true,
+		AudioStreams: []protocol.AudioStream{
+			{Index: 1, Codec: "truehd", Channels: 8, Language: "eng", Default: true},
+			{Index: 2, Codec: "ac3", Channels: 6, Language: "eng"},
+		},
+		AudioIndices: []int{1, 2},
+	}
+
+	// 1. Linux QSV + 1080p cap must combine scale + hwupload in a single -vf flag
+	argsQSVScale, err := BuildEncodeArgsWithOptions("in.mkv", "out.mkv", sm4K, EncodeOptions{
+		Encoder:         "hevc_qsv",
+		Tier:            protocol.QualityCustom,
+		CustomQuality:   20,
+		CustomSpeed:     2,
+		MaxOutputHeight: 1080,
+		QSVDevice:       "/dev/dri/renderD128",
+	})
+	if err != nil {
+		t.Fatalf("QSV scale/custom error: %v", err)
+	}
+	joinedQSV := joinSlice(argsQSVScale)
+	vfCount := 0
+	for _, a := range argsQSVScale {
+		if a == "-vf" {
+			vfCount++
+		}
+	}
+	if vfCount != 1 {
+		t.Fatalf("expected exactly 1 -vf flag, got %d in %v", vfCount, argsQSVScale)
+	}
+	for _, want := range []string{
+		"-vf scale=-2:'min(ih,1080)',format=p010le,hwupload=extra_hw_frames=64",
+		"-c:v hevc_qsv -preset slower -global_quality 21",
+	} {
+		if !containsSub(joinedQSV, want) {
+			t.Fatalf("expected %q in args: %s", want, joinedQSV)
+		}
+	}
+
+	// 2. Source <= cap must NOT emit scale filter (no upscaling)
+	sm720 := sm4K
+	sm720.VideoHeight = 720
+	argsNoUpscale, err := BuildEncodeArgsWithOptions("in.mkv", "out.mkv", sm720, EncodeOptions{
+		Encoder:         "hevc_nvenc",
+		Tier:            protocol.QualityCustom,
+		CustomQuality:   24,
+		CustomSpeed:     4,
+		MaxOutputHeight: 1080,
+	})
+	if err != nil {
+		t.Fatalf("no-upscale error: %v", err)
+	}
+	joinedNoUpscale := joinSlice(argsNoUpscale)
+	if containsSub(joinedNoUpscale, "scale=") {
+		t.Fatalf("did not expect scale filter when source 720 <= cap 1080: %s", joinedNoUpscale)
+	}
+	if !containsSub(joinedNoUpscale, "-c:v hevc_nvenc -preset p4 -rc vbr -cq 28") {
+		t.Fatalf("expected custom NVENC preset p4 CQ 28, got: %s", joinedNoUpscale)
+	}
+
+	// 3. Lossless-only audio conversion + stereo downmix: stream 0 (truehd 8ch) -> eac3 256k 2ch, stream 1 (ac3) -> copy
+	argsLosslessAudio, err := BuildEncodeArgsWithOptions("in.mkv", "out.mkv", sm4K, EncodeOptions{
+		Encoder:            "libx265",
+		Tier:               protocol.QualityCustom,
+		CustomQuality:      22,
+		CustomSpeed:        5,
+		AudioMode:          protocol.AudioModeLosslessOnly,
+		AudioCodec:         protocol.AudioCodecEAC3,
+		AudioDownmixStereo: true,
+	})
+	if err != nil {
+		t.Fatalf("lossless audio error: %v", err)
+	}
+	joinedLossless := joinSlice(argsLosslessAudio)
+	for _, want := range []string{
+		"-c:v libx265 -preset veryfast -crf 22",
+		"-c:a:0 eac3 -b:a:0 256k -ac:a:0 2",
+		"-c:a:1 copy",
+	} {
+		if !containsSub(joinedLossless, want) {
+			t.Fatalf("expected %q in lossless audio args: %s", want, joinedLossless)
+		}
+	}
+
+	// 4. VideoCopy remux + convert_all to Opus
+	smCopy := sm4K
+	smCopy.VideoCopy = true
+	argsRemux, err := BuildEncodeArgsWithOptions("in.mkv", "out.mkv", smCopy, EncodeOptions{
+		Encoder:    "copy",
+		AudioMode:  protocol.AudioModeConvertAll,
+		AudioCodec: protocol.AudioCodecOpus,
+		QSVDevice:  "/dev/dri/renderD128",
+	})
+	if err != nil {
+		t.Fatalf("remux copy error: %v", err)
+	}
+	joinedRemux := joinSlice(argsRemux)
+	if containsSub(joinedRemux, "-init_hw_device") || containsSub(joinedRemux, "-vf ") {
+		t.Fatalf("did not expect hw_device or -vf in VideoCopy mode: %s", joinedRemux)
+	}
+	for _, want := range []string{"-c:v copy", "-c:a:0 libopus -b:a:0 256k", "-c:a:1 libopus -b:a:1 256k"} {
+		if !containsSub(joinedRemux, want) {
+			t.Fatalf("expected %q in remux args: %s", want, joinedRemux)
+		}
+	}
+}
+
 func TestParseProgressLine(t *testing.T) {
 	var state ProgressState
 	lines := []string{

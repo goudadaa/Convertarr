@@ -104,16 +104,20 @@ func (r *Repository) CreateLibrary(lib *protocol.Library) error {
 	res, err := r.db.Exec(`
 		INSERT INTO libraries (
 			name, source_path, output_mode, destination_path, archive_path,
-			target_codec, priority,
-			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent, quality_tier,
-			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
-			created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			target_codec, priority, max_output_height,
+			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent,
+			quality_tier, custom_quality, custom_speed,
+			keep_languages, keep_default_audio, keep_forced_subs,
+			audio_mode, audio_codec, audio_downmix_stereo, cleanup_existing_codec,
+			extra_ffmpeg_args, enabled, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
-		string(lib.TargetCodec), string(lib.Priority),
-		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinFileSizeMB, lib.MinSavingsPercent, string(lib.QualityTier),
-		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs), lib.ExtraFFmpegArgs, boolToInt(lib.Enabled),
-		now, now,
+		string(lib.TargetCodec), string(lib.Priority), lib.MaxOutputHeight,
+		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinFileSizeMB, lib.MinSavingsPercent,
+		string(lib.QualityTier), lib.CustomQuality, lib.CustomSpeed,
+		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs),
+		string(lib.AudioMode), string(lib.AudioCodec), boolToInt(lib.AudioDownmixStereo), boolToInt(lib.CleanupExistingCodec),
+		lib.ExtraFFmpegArgs, boolToInt(lib.Enabled), now, now,
 	)
 	if err != nil {
 		return err
@@ -139,16 +143,20 @@ func (r *Repository) UpdateLibrary(lib *protocol.Library) error {
 	res, err := r.db.Exec(`
 		UPDATE libraries SET
 			name = ?, source_path = ?, output_mode = ?, destination_path = ?, archive_path = ?,
-			target_codec = ?, priority = ?,
-			skip_if_already_hevc = ?, min_bitrate_kbps = ?, min_file_size_mb = ?, min_savings_percent = ?, quality_tier = ?,
-			keep_languages = ?, keep_default_audio = ?, keep_forced_subs = ?, extra_ffmpeg_args = ?,
-			enabled = ?, updated_at = ?
+			target_codec = ?, priority = ?, max_output_height = ?,
+			skip_if_already_hevc = ?, min_bitrate_kbps = ?, min_file_size_mb = ?, min_savings_percent = ?,
+			quality_tier = ?, custom_quality = ?, custom_speed = ?,
+			keep_languages = ?, keep_default_audio = ?, keep_forced_subs = ?,
+			audio_mode = ?, audio_codec = ?, audio_downmix_stereo = ?, cleanup_existing_codec = ?,
+			extra_ffmpeg_args = ?, enabled = ?, updated_at = ?
 		WHERE id = ?`,
 		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
-		string(lib.TargetCodec), string(lib.Priority),
-		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinFileSizeMB, lib.MinSavingsPercent, string(lib.QualityTier),
-		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs), lib.ExtraFFmpegArgs,
-		boolToInt(lib.Enabled), now, lib.ID,
+		string(lib.TargetCodec), string(lib.Priority), lib.MaxOutputHeight,
+		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinFileSizeMB, lib.MinSavingsPercent,
+		string(lib.QualityTier), lib.CustomQuality, lib.CustomSpeed,
+		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs),
+		string(lib.AudioMode), string(lib.AudioCodec), boolToInt(lib.AudioDownmixStereo), boolToInt(lib.CleanupExistingCodec),
+		lib.ExtraFFmpegArgs, boolToInt(lib.Enabled), now, lib.ID,
 	)
 	if err != nil {
 		return err
@@ -176,10 +184,12 @@ func (r *Repository) DeleteLibrary(id int64) error {
 func (r *Repository) GetLibrary(id int64) (*protocol.Library, error) {
 	row := r.db.QueryRow(`
 		SELECT id, name, source_path, output_mode, destination_path, archive_path,
-			target_codec, priority,
-			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent, quality_tier,
-			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
-			created_at, updated_at
+			target_codec, priority, max_output_height,
+			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent,
+			quality_tier, custom_quality, custom_speed,
+			keep_languages, keep_default_audio, keep_forced_subs,
+			audio_mode, audio_codec, audio_downmix_stereo, cleanup_existing_codec,
+			extra_ffmpeg_args, enabled, created_at, updated_at
 		FROM libraries WHERE id = ?`, id)
 	lib, err := scanLibrary(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -191,10 +201,12 @@ func (r *Repository) GetLibrary(id int64) (*protocol.Library, error) {
 func (r *Repository) ListLibraries() ([]protocol.Library, error) {
 	rows, err := r.db.Query(`
 		SELECT id, name, source_path, output_mode, destination_path, archive_path,
-			target_codec, priority,
-			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent, quality_tier,
-			keep_languages, keep_default_audio, keep_forced_subs, extra_ffmpeg_args, enabled,
-			created_at, updated_at
+			target_codec, priority, max_output_height,
+			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent,
+			quality_tier, custom_quality, custom_speed,
+			keep_languages, keep_default_audio, keep_forced_subs,
+			audio_mode, audio_codec, audio_downmix_stereo, cleanup_existing_codec,
+			extra_ffmpeg_args, enabled, created_at, updated_at
 		FROM libraries ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
@@ -225,8 +237,31 @@ func normalizeLibraryDefaults(lib *protocol.Library) {
 	if lib.Priority == "" {
 		lib.Priority = protocol.PriorityNormal
 	}
+	if lib.MaxOutputHeight < 0 {
+		lib.MaxOutputHeight = 0
+	}
 	if lib.QualityTier == "" {
 		lib.QualityTier = protocol.QualityBalanced
+	}
+	if lib.CustomQuality == 0 {
+		lib.CustomQuality = 24
+	} else if lib.CustomQuality < 16 {
+		lib.CustomQuality = 16
+	} else if lib.CustomQuality > 38 {
+		lib.CustomQuality = 38
+	}
+	if lib.CustomSpeed == 0 {
+		lib.CustomSpeed = 3
+	} else if lib.CustomSpeed < 1 {
+		lib.CustomSpeed = 1
+	} else if lib.CustomSpeed > 5 {
+		lib.CustomSpeed = 5
+	}
+	if lib.AudioMode == "" {
+		lib.AudioMode = protocol.AudioModeCopy
+	}
+	if lib.AudioCodec == "" {
+		lib.AudioCodec = protocol.AudioCodecEAC3
 	}
 	if lib.MinBitrateKbps < 0 {
 		lib.MinBitrateKbps = 0
@@ -748,7 +783,7 @@ func (r *Repository) ClaimNextPendingJob(
 	defer tx.Rollback()
 
 	rows, err := tx.Query(`
-		SELECT j.id, j.library_id, j.source_size_bytes, l.source_path, l.target_codec, j.video_height
+		SELECT j.id, j.library_id, j.source_size_bytes, l.source_path, l.target_codec, j.video_height, j.stream_map_json
 		FROM jobs j
 		JOIN libraries l ON l.id = j.library_id
 		WHERE j.status = 'pending' AND l.enabled = 1
@@ -761,9 +796,9 @@ func (r *Repository) ClaimNextPendingJob(
 	var selectedEncoder string
 	for rows.Next() {
 		var cid, libID, srcSize int64
-		var srcPath, targetCodec string
+		var srcPath, targetCodec, smJSON string
 		var videoHeight int
-		if err := rows.Scan(&cid, &libID, &srcSize, &srcPath, &targetCodec, &videoHeight); err != nil {
+		if err := rows.Scan(&cid, &libID, &srcSize, &srcPath, &targetCodec, &videoHeight, &smJSON); err != nil {
 			rows.Close()
 			return nil, nil, "", err
 		}
@@ -773,7 +808,14 @@ func (r *Repository) ClaimNextPendingJob(
 		if routing.MaxResolutionHeight > 0 && videoHeight > routing.MaxResolutionHeight+16 {
 			continue
 		}
-		matched := matchEncoderForTargetCodec(protocol.TargetCodec(targetCodec), offeredEncoders, routing.DisabledEncoders)
+		var sm protocol.StreamMap
+		_ = json.Unmarshal([]byte(smJSON), &sm)
+		var matched string
+		if sm.VideoCopy {
+			matched = "copy"
+		} else {
+			matched = matchEncoderForTargetCodec(protocol.TargetCodec(targetCodec), offeredEncoders, routing.DisabledEncoders)
+		}
 		if matched == "" {
 			continue
 		}
@@ -1144,35 +1186,36 @@ type scanner interface {
 
 func scanLibrary(s scanner) (*protocol.Library, error) {
 	var lib protocol.Library
-	var mode, targetCodec, priority, tier, langsJSON string
-	var skipHEVC, keepDef, keepForced, enabled int
+	var mode, targetCodec, priority, tier, langsJSON, audioMode, audioCodec string
+	var skipHEVC, keepDef, keepForced, audioDownmix, cleanupExisting, enabled int
 	err := s.Scan(
 		&lib.ID, &lib.Name, &lib.SourcePath, &mode, &lib.DestinationPath, &lib.ArchivePath,
-		&targetCodec, &priority,
-		&skipHEVC, &lib.MinBitrateKbps, &lib.MinFileSizeMB, &lib.MinSavingsPercent, &tier,
-		&langsJSON, &keepDef, &keepForced, &lib.ExtraFFmpegArgs, &enabled,
-		&lib.CreatedAt, &lib.UpdatedAt,
+		&targetCodec, &priority, &lib.MaxOutputHeight,
+		&skipHEVC, &lib.MinBitrateKbps, &lib.MinFileSizeMB, &lib.MinSavingsPercent,
+		&tier, &lib.CustomQuality, &lib.CustomSpeed,
+		&langsJSON, &keepDef, &keepForced,
+		&audioMode, &audioCodec, &audioDownmix, &cleanupExisting,
+		&lib.ExtraFFmpegArgs, &enabled, &lib.CreatedAt, &lib.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
 	lib.OutputMode = protocol.OutputMode(mode)
 	lib.TargetCodec = protocol.TargetCodec(targetCodec)
-	if lib.TargetCodec == "" {
-		lib.TargetCodec = protocol.TargetCodecHEVC
-	}
 	lib.Priority = protocol.LibraryPriority(priority)
-	if lib.Priority == "" {
-		lib.Priority = protocol.PriorityNormal
-	}
 	lib.QualityTier = protocol.QualityTier(tier)
 	lib.SkipIfAlreadyHEVC = skipHEVC != 0
 	lib.KeepDefaultAudio = keepDef != 0
 	lib.KeepForcedSubs = keepForced != 0
+	lib.AudioMode = protocol.AudioMode(audioMode)
+	lib.AudioCodec = protocol.AudioCodec(audioCodec)
+	lib.AudioDownmixStereo = audioDownmix != 0
+	lib.CleanupExistingCodec = cleanupExisting != 0
 	lib.Enabled = enabled != 0
 	if err := json.Unmarshal([]byte(langsJSON), &lib.KeepLanguages); err != nil {
 		lib.KeepLanguages = []string{"eng", "und"}
 	}
+	normalizeLibraryDefaults(&lib)
 	return &lib, nil
 }
 
