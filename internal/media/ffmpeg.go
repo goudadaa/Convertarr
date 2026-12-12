@@ -25,11 +25,30 @@ type EncodeOptions struct {
 	CustomQuality      int
 	CustomSpeed        int
 	MaxOutputHeight    int
+	CropFilter         string
 	AudioMode          protocol.AudioMode
 	AudioCodec         protocol.AudioCodec
 	AudioDownmixStereo bool
 	ExtraArgs          string
 	QSVDevice          string
+}
+
+func maxWidthForHeight(maxH int) int {
+	switch maxH {
+	case 2160:
+		return 3840
+	case 1080:
+		return 1920
+	case 720:
+		return 1280
+	case 480:
+		return 854
+	default:
+		if maxH <= 0 {
+			return 0
+		}
+		return ((maxH * 16 / 9) + 1) &^ 1
+	}
 }
 
 // BuildEncodeArgs builds the exact FFmpeg argument list for transcoding a job into MKV.
@@ -116,8 +135,20 @@ func BuildEncodeArgsWithOptions(
 		args = append(args, "-c:v", "copy")
 	} else {
 		var vfParts []string
-		if opts.MaxOutputHeight > 0 && (sm.VideoHeight == 0 || sm.VideoHeight > opts.MaxOutputHeight+16) {
-			vfParts = append(vfParts, fmt.Sprintf("scale=-2:'min(ih,%d)'", opts.MaxOutputHeight))
+		cropFilter := strings.TrimSpace(opts.CropFilter)
+		if cropFilter != "" {
+			vfParts = append(vfParts, cropFilter)
+		}
+		if opts.MaxOutputHeight > 0 {
+			maxW := maxWidthForHeight(opts.MaxOutputHeight)
+			needsScale := sm.VideoHeight == 0 || sm.VideoHeight > opts.MaxOutputHeight+16 ||
+				(cropFilter != "" && (sm.VideoWidth == 0 || sm.VideoWidth > maxW+16))
+			if needsScale {
+				vfParts = append(vfParts, fmt.Sprintf(
+					"scale='min(iw,%d)':'min(ih,%d)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+					maxW, opts.MaxOutputHeight,
+				))
+			}
 		}
 		if isQSV && opts.QSVDevice != "" {
 			if sm.Is10Bit {

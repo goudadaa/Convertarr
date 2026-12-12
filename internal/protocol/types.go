@@ -145,6 +145,7 @@ type SubtitleStream struct {
 type StreamMap struct {
 	VideoIndex        int              `json:"video_index"`
 	VideoCodec        string           `json:"video_codec"`
+	VideoWidth        int              `json:"video_width,omitempty"`
 	VideoHeight       int              `json:"video_height,omitempty"`
 	PixFmt            string           `json:"pix_fmt"`
 	Is10Bit           bool             `json:"is_10bit"`
@@ -171,6 +172,7 @@ type Library struct {
 	TargetCodec          TargetCodec     `json:"target_codec"`
 	Priority             LibraryPriority `json:"priority"`
 	MaxOutputHeight      int             `json:"max_output_height"`
+	CropBlackBars        bool            `json:"crop_black_bars"`
 	SkipIfAlreadyHEVC    bool            `json:"skip_if_already_hevc"`
 	MinBitrateKbps       int             `json:"min_bitrate_kbps"`
 	MinFileSizeMB        int             `json:"min_file_size_mb"`
@@ -273,6 +275,7 @@ type ClaimResponse struct {
 	Encoder            string      `json:"encoder,omitempty"`
 	TargetCodec        TargetCodec `json:"target_codec,omitempty"`
 	MaxOutputHeight    int         `json:"max_output_height,omitempty"`
+	CropBlackBars      bool        `json:"crop_black_bars,omitempty"`
 	QualityTier        QualityTier `json:"quality_tier"`
 	CustomQuality      int         `json:"custom_quality,omitempty"`
 	CustomSpeed        int         `json:"custom_speed,omitempty"`

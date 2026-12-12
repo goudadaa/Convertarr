@@ -956,13 +956,35 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 	}
 	outputPath := filepath.Join(scratchJobDir, "output.mkv")
 
-	// 2. Encode with FFmpeg
+	// 2. Encode with FFmpeg (detecting black bars first when enabled)
+	var cropFilter string
+	if claim.CropBlackBars && !claim.Job.StreamMap.VideoCopy {
+		var cropErr error
+		cropFilter, cropErr = media.DetectCrop(
+			jobCtx,
+			inputPath,
+			claim.Job.DurationSec,
+			claim.Job.StreamMap.VideoWidth,
+			claim.Job.StreamMap.VideoHeight,
+		)
+		if parentCtx.Err() != nil || errors.Is(cropErr, context.Canceled) {
+			return
+		}
+		if cropErr != nil {
+			log.Printf("[node %s] job %d cropdetect failed (encoding uncropped): %v", w.cfg.Name, jobID, cropErr)
+			cropFilter = ""
+		} else if cropFilter != "" {
+			log.Printf("[node %s] job %d detected black bars -> %s", w.cfg.Name, jobID, cropFilter)
+		}
+	}
+
 	args, err := media.BuildEncodeArgsWithOptions(inputPath, outputPath, claim.Job.StreamMap, media.EncodeOptions{
 		Encoder:            encoder,
 		Tier:               claim.QualityTier,
 		CustomQuality:      claim.CustomQuality,
 		CustomSpeed:        claim.CustomSpeed,
 		MaxOutputHeight:    claim.MaxOutputHeight,
+		CropFilter:         cropFilter,
 		AudioMode:          claim.AudioMode,
 		AudioCodec:         claim.AudioCodec,
 		AudioDownmixStereo: claim.AudioDownmixStereo,

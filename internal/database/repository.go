@@ -104,15 +104,15 @@ func (r *Repository) CreateLibrary(lib *protocol.Library) error {
 	res, err := r.db.Exec(`
 		INSERT INTO libraries (
 			name, source_path, output_mode, destination_path, archive_path,
-			target_codec, priority, max_output_height,
+			target_codec, priority, max_output_height, crop_black_bars,
 			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent,
 			quality_tier, custom_quality, custom_speed,
 			keep_languages, keep_default_audio, keep_forced_subs,
 			audio_mode, audio_codec, audio_downmix_stereo, cleanup_existing_codec,
 			extra_ffmpeg_args, enabled, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
-		string(lib.TargetCodec), string(lib.Priority), lib.MaxOutputHeight,
+		string(lib.TargetCodec), string(lib.Priority), lib.MaxOutputHeight, boolToInt(lib.CropBlackBars),
 		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinFileSizeMB, lib.MinSavingsPercent,
 		string(lib.QualityTier), lib.CustomQuality, lib.CustomSpeed,
 		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs),
@@ -143,7 +143,7 @@ func (r *Repository) UpdateLibrary(lib *protocol.Library) error {
 	res, err := r.db.Exec(`
 		UPDATE libraries SET
 			name = ?, source_path = ?, output_mode = ?, destination_path = ?, archive_path = ?,
-			target_codec = ?, priority = ?, max_output_height = ?,
+			target_codec = ?, priority = ?, max_output_height = ?, crop_black_bars = ?,
 			skip_if_already_hevc = ?, min_bitrate_kbps = ?, min_file_size_mb = ?, min_savings_percent = ?,
 			quality_tier = ?, custom_quality = ?, custom_speed = ?,
 			keep_languages = ?, keep_default_audio = ?, keep_forced_subs = ?,
@@ -151,7 +151,7 @@ func (r *Repository) UpdateLibrary(lib *protocol.Library) error {
 			extra_ffmpeg_args = ?, enabled = ?, updated_at = ?
 		WHERE id = ?`,
 		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
-		string(lib.TargetCodec), string(lib.Priority), lib.MaxOutputHeight,
+		string(lib.TargetCodec), string(lib.Priority), lib.MaxOutputHeight, boolToInt(lib.CropBlackBars),
 		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinFileSizeMB, lib.MinSavingsPercent,
 		string(lib.QualityTier), lib.CustomQuality, lib.CustomSpeed,
 		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs),
@@ -184,7 +184,7 @@ func (r *Repository) DeleteLibrary(id int64) error {
 func (r *Repository) GetLibrary(id int64) (*protocol.Library, error) {
 	row := r.db.QueryRow(`
 		SELECT id, name, source_path, output_mode, destination_path, archive_path,
-			target_codec, priority, max_output_height,
+			target_codec, priority, max_output_height, crop_black_bars,
 			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent,
 			quality_tier, custom_quality, custom_speed,
 			keep_languages, keep_default_audio, keep_forced_subs,
@@ -201,7 +201,7 @@ func (r *Repository) GetLibrary(id int64) (*protocol.Library, error) {
 func (r *Repository) ListLibraries() ([]protocol.Library, error) {
 	rows, err := r.db.Query(`
 		SELECT id, name, source_path, output_mode, destination_path, archive_path,
-			target_codec, priority, max_output_height,
+			target_codec, priority, max_output_height, crop_black_bars,
 			skip_if_already_hevc, min_bitrate_kbps, min_file_size_mb, min_savings_percent,
 			quality_tier, custom_quality, custom_speed,
 			keep_languages, keep_default_audio, keep_forced_subs,
@@ -1187,10 +1187,10 @@ type scanner interface {
 func scanLibrary(s scanner) (*protocol.Library, error) {
 	var lib protocol.Library
 	var mode, targetCodec, priority, tier, langsJSON, audioMode, audioCodec string
-	var skipHEVC, keepDef, keepForced, audioDownmix, cleanupExisting, enabled int
+	var cropBlackBars, skipHEVC, keepDef, keepForced, audioDownmix, cleanupExisting, enabled int
 	err := s.Scan(
 		&lib.ID, &lib.Name, &lib.SourcePath, &mode, &lib.DestinationPath, &lib.ArchivePath,
-		&targetCodec, &priority, &lib.MaxOutputHeight,
+		&targetCodec, &priority, &lib.MaxOutputHeight, &cropBlackBars,
 		&skipHEVC, &lib.MinBitrateKbps, &lib.MinFileSizeMB, &lib.MinSavingsPercent,
 		&tier, &lib.CustomQuality, &lib.CustomSpeed,
 		&langsJSON, &keepDef, &keepForced,
@@ -1204,6 +1204,7 @@ func scanLibrary(s scanner) (*protocol.Library, error) {
 	lib.TargetCodec = protocol.TargetCodec(targetCodec)
 	lib.Priority = protocol.LibraryPriority(priority)
 	lib.QualityTier = protocol.QualityTier(tier)
+	lib.CropBlackBars = cropBlackBars != 0
 	lib.SkipIfAlreadyHEVC = skipHEVC != 0
 	lib.KeepDefaultAudio = keepDef != 0
 	lib.KeepForcedSubs = keepForced != 0

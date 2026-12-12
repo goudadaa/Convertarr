@@ -60,6 +60,7 @@ type FFprobeStream struct {
 type ProbeSummary struct {
 	Raw          FFprobeOutput
 	VideoCodec   string
+	VideoWidth   int
 	VideoHeight  int
 	BitrateKbps  int
 	DurationSec  float64
@@ -114,6 +115,7 @@ func Probe(ctx context.Context, filePath string) (*ProbeSummary, error) {
 	for _, s := range out.Streams {
 		if s.CodecType == "video" && s.Disposition.AttachedPic == 0 && summary.VideoCodec == "" {
 			summary.VideoCodec = strings.ToLower(s.CodecName)
+			summary.VideoWidth = s.Width
 			summary.VideoHeight = s.Height
 			if b, err := strconv.ParseInt(s.BitRate, 10, 64); err == nil && b > 0 {
 				videoBitrateBps = b

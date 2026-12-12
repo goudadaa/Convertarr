@@ -386,21 +386,34 @@ func TestLegacySchemaMigration(t *testing.T) {
 	if err != nil || len(libs) != 1 || libs[0].TargetCodec != protocol.TargetCodecHEVC || libs[0].Priority != protocol.PriorityNormal {
 		t.Fatalf("unexpected migrated library: %+v err=%v", libs, err)
 	}
-	if libs[0].MaxOutputHeight != 0 || libs[0].CustomQuality != 24 || libs[0].CustomSpeed != 3 ||
+	if libs[0].MaxOutputHeight != 0 || libs[0].CropBlackBars || libs[0].CustomQuality != 24 || libs[0].CustomSpeed != 3 ||
 		libs[0].AudioMode != protocol.AudioModeCopy || libs[0].AudioCodec != protocol.AudioCodecEAC3 {
 		t.Fatalf("unexpected migrated wizard defaults: %+v", libs[0])
 	}
 
 	// Verify VideoCopy job claims with encoder="copy" even on an HEVC-only node for an AV1 library
 	av1Lib := &protocol.Library{
-		Name:        "AV1Cleanup",
-		SourcePath:  "/media/av1",
-		OutputMode:  protocol.OutputModeOverwrite,
-		TargetCodec: protocol.TargetCodecAV1,
-		Enabled:     true,
+		Name:          "AV1Cleanup",
+		SourcePath:    "/media/av1",
+		OutputMode:    protocol.OutputModeOverwrite,
+		TargetCodec:   protocol.TargetCodecAV1,
+		CropBlackBars: true,
+		Enabled:       true,
 	}
 	if err := repo.CreateLibrary(av1Lib); err != nil {
 		t.Fatal(err)
+	}
+	gotAV1Lib, err := repo.GetLibrary(av1Lib.ID)
+	if err != nil || !gotAV1Lib.CropBlackBars {
+		t.Fatalf("expected CropBlackBars=true to persist, got lib=%+v err=%v", gotAV1Lib, err)
+	}
+	av1Lib.CropBlackBars = false
+	if err := repo.UpdateLibrary(av1Lib); err != nil {
+		t.Fatal(err)
+	}
+	gotAV1Lib2, err := repo.GetLibrary(av1Lib.ID)
+	if err != nil || gotAV1Lib2.CropBlackBars {
+		t.Fatalf("expected CropBlackBars=false after update, got lib=%+v err=%v", gotAV1Lib2, err)
 	}
 	if _, err := repo.UpsertScannedJob(&protocol.Job{
 		LibraryID:    av1Lib.ID,

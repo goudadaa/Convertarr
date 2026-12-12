@@ -730,6 +730,7 @@ func (s *Server) handleClaimJob(w http.ResponseWriter, r *http.Request) {
 		Encoder:            selectedEnc,
 		TargetCodec:        lib.TargetCodec,
 		MaxOutputHeight:    lib.MaxOutputHeight,
+		CropBlackBars:      lib.CropBlackBars,
 		QualityTier:        lib.QualityTier,
 		CustomQuality:      lib.CustomQuality,
 		CustomSpeed:        lib.CustomSpeed,

@@ -39,6 +39,7 @@ func BuildStreamMap(probe *ProbeSummary, keepLanguages []string, keepDefaultAudi
 				foundVideo = true
 				sm.VideoIndex = s.Index
 				sm.VideoCodec = strings.ToLower(s.CodecName)
+				sm.VideoWidth = s.Width
 				sm.VideoHeight = s.Height
 				sm.PixFmt = strings.ToLower(s.PixFmt)
 				sm.Is10Bit = is10BitStream(*s)

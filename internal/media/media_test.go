@@ -187,6 +187,7 @@ func TestBuildEncodeArgs(t *testing.T) {
 func TestResolutionScalingCustomSlidersAudioAndVideoCopy(t *testing.T) {
 	sm4K := protocol.StreamMap{
 		VideoIndex:  0,
+		VideoWidth:  3840,
 		VideoHeight: 2160,
 		Is10Bit:     true,
 		AudioStreams: []protocol.AudioStream{
@@ -219,7 +220,7 @@ func TestResolutionScalingCustomSlidersAudioAndVideoCopy(t *testing.T) {
 		t.Fatalf("expected exactly 1 -vf flag, got %d in %v", vfCount, argsQSVScale)
 	}
 	for _, want := range []string{
-		"-vf scale=-2:'min(ih,1080)',format=p010le,hwupload=extra_hw_frames=64",
+		"-vf scale='min(iw,1920)':'min(ih,1080)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=p010le,hwupload=extra_hw_frames=64",
 		"-c:v hevc_qsv -preset slower -global_quality 21",
 	} {
 		if !containsSub(joinedQSV, want) {
@@ -227,8 +228,34 @@ func TestResolutionScalingCustomSlidersAudioAndVideoCopy(t *testing.T) {
 		}
 	}
 
+	// 1b. Crop + Scale + Linux QSV hwupload must preserve crop -> scale -> hwupload order in one -vf flag
+	argsQSVCropScale, err := BuildEncodeArgsWithOptions("in.mkv", "out.mkv", sm4K, EncodeOptions{
+		Encoder:         "hevc_qsv",
+		Tier:            protocol.QualityBalanced,
+		MaxOutputHeight: 1080,
+		CropFilter:      "crop=3840:1600:0:280",
+		QSVDevice:       "/dev/dri/renderD128",
+	})
+	if err != nil {
+		t.Fatalf("QSV crop+scale error: %v", err)
+	}
+	vfCropCount := 0
+	for _, a := range argsQSVCropScale {
+		if a == "-vf" {
+			vfCropCount++
+		}
+	}
+	if vfCropCount != 1 {
+		t.Fatalf("expected exactly 1 -vf flag with crop+scale, got %d in %v", vfCropCount, argsQSVCropScale)
+	}
+	wantCropScaleVF := "-vf crop=3840:1600:0:280,scale='min(iw,1920)':'min(ih,1080)':force_original_aspect_ratio=decrease:force_divisible_by=2,format=p010le,hwupload=extra_hw_frames=64"
+	if !containsSub(joinSlice(argsQSVCropScale), wantCropScaleVF) {
+		t.Fatalf("expected %q in args: %s", wantCropScaleVF, joinSlice(argsQSVCropScale))
+	}
+
 	// 2. Source <= cap must NOT emit scale filter (no upscaling)
 	sm720 := sm4K
+	sm720.VideoWidth = 1280
 	sm720.VideoHeight = 720
 	argsNoUpscale, err := BuildEncodeArgsWithOptions("in.mkv", "out.mkv", sm720, EncodeOptions{
 		Encoder:         "hevc_nvenc",
@@ -272,11 +299,12 @@ func TestResolutionScalingCustomSlidersAudioAndVideoCopy(t *testing.T) {
 		}
 	}
 
-	// 4. VideoCopy remux + convert_all to Opus
+	// 4. VideoCopy remux + convert_all to Opus (ignores CropFilter and QSV hwupload)
 	smCopy := sm4K
 	smCopy.VideoCopy = true
 	argsRemux, err := BuildEncodeArgsWithOptions("in.mkv", "out.mkv", smCopy, EncodeOptions{
 		Encoder:    "copy",
+		CropFilter: "crop=3840:1600:0:280",
 		AudioMode:  protocol.AudioModeConvertAll,
 		AudioCodec: protocol.AudioCodecOpus,
 		QSVDevice:  "/dev/dri/renderD128",
@@ -292,6 +320,63 @@ func TestResolutionScalingCustomSlidersAudioAndVideoCopy(t *testing.T) {
 		if !containsSub(joinedRemux, want) {
 			t.Fatalf("expected %q in remux args: %s", want, joinedRemux)
 		}
+	}
+}
+
+func TestParseCropDetectAndComputeSafeCrop(t *testing.T) {
+	stderr := `
+[Parsed_cropdetect_0 @ 0x1234] x1:0 x2:3839 y1:280 y2:1879 w:3840 h:1600 x:0 y:280 pts:100 t:10.00 crop=3840:1600:0:280
+[Parsed_cropdetect_0 @ 0x1234] x1:0 x2:3839 y1:279 y2:1879 w:3840 h:1602 x:0 y:278 pts:200 t:20.00 crop=3840:1602:0:278
+`
+	parsed := ParseCropDetectOutput(stderr)
+	if len(parsed) != 2 || parsed[0] != (CropRect{W: 3840, H: 1600, X: 0, Y: 280}) {
+		t.Fatalf("unexpected parsed crop rects: %+v", parsed)
+	}
+
+	// 1. Standard 4K 2.39:1 letterbox -> exact 3840x1600 crop
+	if got := ComputeSafeCrop(3840, 2160, []CropRect{
+		{W: 3840, H: 1600, X: 0, Y: 280},
+		{W: 3840, H: 1600, X: 0, Y: 280},
+	}); got != "crop=3840:1600:0:280" {
+		t.Fatalf("expected crop=3840:1600:0:280, got %q", got)
+	}
+
+	// 2. Variable-aspect (IMAX) scenes: union covers full 3840x2160 frame -> skip cropping
+	if got := ComputeSafeCrop(3840, 2160, []CropRect{
+		{W: 3840, H: 1600, X: 0, Y: 280},
+		{W: 3840, H: 2160, X: 0, Y: 0},
+	}); got != "" {
+		t.Fatalf("expected empty crop for mixed IMAX aspect ratio, got %q", got)
+	}
+
+	// 3. Dark-frame degenerate sample ignored when real letterbox samples exist
+	if got := ComputeSafeCrop(1920, 1080, []CropRect{
+		{W: 64, H: 48, X: 900, Y: 500},
+		{W: 1920, H: 800, X: 0, Y: 140},
+		{W: 1920, H: 800, X: 0, Y: 140},
+	}); got != "crop=1920:800:0:140" {
+		t.Fatalf("expected crop=1920:800:0:140 ignoring dark frame, got %q", got)
+	}
+
+	// 4. Tiny noise crop (<16px removed) ignored
+	if got := ComputeSafeCrop(1920, 1080, []CropRect{
+		{W: 1916, H: 1076, X: 2, Y: 2},
+	}); got != "" {
+		t.Fatalf("expected tiny crop to be ignored, got %q", got)
+	}
+
+	// 5. Over-aggressive crop (<60% retained) ignored
+	if got := ComputeSafeCrop(1920, 1080, []CropRect{
+		{W: 1920, H: 600, X: 0, Y: 240},
+	}); got != "" {
+		t.Fatalf("expected over-aggressive crop to be ignored, got %q", got)
+	}
+
+	// 6. Odd coordinates/dimensions safely aligned to even and within bounds
+	if got := ComputeSafeCrop(1920, 1080, []CropRect{
+		{W: 1919, H: 801, X: 1, Y: 139},
+	}); got != "crop=1920:802:0:138" {
+		t.Fatalf("expected even-aligned crop=1920:802:0:138, got %q", got)
 	}
 }
 

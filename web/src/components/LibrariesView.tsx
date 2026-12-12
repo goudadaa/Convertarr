@@ -68,6 +68,7 @@ const EMPTY_FORM: LibraryForm = {
   target_codec: "hevc",
   priority: "normal",
   max_output_height: 0,
+  crop_black_bars: false,
   skip_if_already_hevc: true,
   min_bitrate_kbps: 0,
   min_file_size_mb: 0,
@@ -150,6 +151,7 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
       target_codec: lib.target_codec || "hevc",
       priority: lib.priority || "normal",
       max_output_height: lib.max_output_height || 0,
+      crop_black_bars: !!lib.crop_black_bars,
       skip_if_already_hevc: lib.skip_if_already_hevc,
       min_bitrate_kbps: lib.min_bitrate_kbps,
       min_file_size_mb: lib.min_file_size_mb || 0,
@@ -362,6 +364,11 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
                     {lib.max_output_height > 0 && (
                       <span className="rounded-md bg-cyan-500/15 px-2.5 py-1 font-medium text-cyan-300">
                         {formatResolutionCap(lib.max_output_height)}
+                      </span>
+                    )}
+                    {lib.crop_black_bars && (
+                      <span className="rounded-md bg-fuchsia-500/15 px-2.5 py-1 font-medium text-fuchsia-300">
+                        Crop Black Bars
                       </span>
                     )}
                     {lib.priority && lib.priority !== "normal" && (
@@ -626,6 +633,27 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
                   </p>
                 </div>
               </div>
+
+              <label className="flex items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={form.crop_black_bars}
+                  onChange={(e) =>
+                    setForm({ ...form, crop_black_bars: e.target.checked })
+                  }
+                  className="mt-0.5 rounded border-slate-700 bg-slate-900 accent-indigo-500"
+                />
+                <span>
+                  <span className="font-medium text-slate-100">
+                    Remove black bars (auto-crop)
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-slate-400">
+                    Samples multiple points before encoding to detect and crop letterbox/pillarbox
+                    black bars. Automatically preserves variable-aspect (IMAX) scenes. Ignored when
+                    video stream is copied.
+                  </span>
+                </span>
+              </label>
 
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-300">Quality Tier</label>

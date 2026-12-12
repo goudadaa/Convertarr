@@ -77,6 +77,7 @@ export interface Library {
   target_codec: TargetCodec;
   priority: LibraryPriority;
   max_output_height: number;
+  crop_black_bars: boolean;
   skip_if_already_hevc: boolean;
   min_bitrate_kbps: number;
   min_file_size_mb: number;
