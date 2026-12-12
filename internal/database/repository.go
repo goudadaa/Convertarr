@@ -578,7 +578,7 @@ func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
 
 	if filter.Status != "" && filter.Status != "all" {
 		if filter.Status == "active" {
-			where = append(where, `j.status IN ('assigned','transferring','encoding','verifying','uploading')`)
+			where = append(where, `j.status IN ('assigned','transferring','staged','encoding','verifying','uploading')`)
 		} else {
 			where = append(where, `j.status = ?`)
 			args = append(args, filter.Status)
@@ -624,6 +624,7 @@ func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
 		CASE j.status
 			WHEN 'encoding' THEN 0
 			WHEN 'transferring' THEN 0
+			WHEN 'staged' THEN 0
 			WHEN 'verifying' THEN 0
 			WHEN 'uploading' THEN 0
 			WHEN 'assigned' THEN 0
@@ -632,7 +633,7 @@ func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
 			WHEN 'completed' THEN 3
 			ELSE 4
 		END,
-		CASE WHEN j.status IN ('assigned','transferring','encoding','verifying','uploading') THEN j.id ELSE 0 END ASC,
+		CASE WHEN j.status IN ('assigned','transferring','staged','encoding','verifying','uploading') THEN j.id ELSE 0 END ASC,
 		CASE WHEN j.status = 'pending' THEN CASE COALESCE(l.priority,'normal') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END ELSE 0 END ASC,
 		` + pendingOrderExpr + `,
 		COALESCE(j.completed_at, j.updated_at) DESC, j.id DESC
@@ -660,7 +661,7 @@ func (r *Repository) ListJobs(filter JobFilter) ([]protocol.Job, int, error) {
 }
 
 func (r *Repository) ListActiveJobs() ([]protocol.Job, error) {
-	rows, err := r.db.Query(jobSelectSQL + ` WHERE j.status IN ('assigned','transferring','encoding','verifying','uploading') ORDER BY j.id ASC`)
+	rows, err := r.db.Query(jobSelectSQL + ` WHERE j.status IN ('assigned','transferring','staged','encoding','verifying','uploading') ORDER BY j.id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -880,7 +881,7 @@ func (r *Repository) UpdateJobProgress(jobID int64, nodeID string, status protoc
 		SET status = ?, progress_percent = ?, fps = ?, eta_sec = ?,
 			encoder_used = CASE WHEN ? != '' THEN ? ELSE encoder_used END,
 			updated_at = ?
-		WHERE id = ? AND assigned_node_id = ? AND status IN ('assigned','transferring','encoding','verifying','uploading')`,
+		WHERE id = ? AND assigned_node_id = ? AND status IN ('assigned','transferring','staged','encoding','verifying','uploading')`,
 		string(status), pct, fps, etaSec, encoder, encoder, now, jobID, nodeID,
 	)
 	if err != nil {
@@ -899,6 +900,23 @@ func (r *Repository) CompleteJob(jobID int64, outputSizeBytes int64, outputRelPa
 			completed_at = ?, updated_at = ?
 		WHERE id = ?`,
 		outputSizeBytes, outputRelPath, outputMtime, encoder, encoder, now, now, jobID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetJob(jobID)
+}
+
+// ReleaseJob returns an unstarted staged/downloading/assigned job back to pending without counting a retry.
+func (r *Repository) ReleaseJob(jobID int64, nodeID string) (*protocol.Job, error) {
+	now := time.Now().UTC()
+	_, err := r.db.Exec(`
+		UPDATE jobs
+		SET status = 'pending', assigned_node_id = '', encoder_used = '',
+			progress_percent = 0, fps = 0, eta_sec = 0, updated_at = ?
+		WHERE id = ? AND status IN ('assigned','transferring','staged')
+		  AND (? = '' OR assigned_node_id = ?)`,
+		now, jobID, nodeID, nodeID,
 	)
 	if err != nil {
 		return nil, err
@@ -1077,7 +1095,7 @@ func (r *Repository) RequeueStaleJobs(timeout time.Duration, maxRetries int) ([]
 
 		jRows, err := r.db.Query(`
 			SELECT id, retry_count FROM jobs
-			WHERE assigned_node_id = ? AND status IN ('assigned','transferring','encoding','verifying','uploading')`,
+			WHERE assigned_node_id = ? AND status IN ('assigned','transferring','staged','encoding','verifying','uploading')`,
 			nodeID,
 		)
 		if err != nil {
@@ -1127,7 +1145,7 @@ func (r *Repository) GetDashboardStats() (*protocol.DashboardStats, error) {
 			COALESCE(SUM(CASE WHEN status = 'completed' THEN source_size_bytes ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'completed' THEN output_size_bytes ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0),
-			COALESCE(SUM(CASE WHEN status IN ('assigned','transferring','encoding','verifying','uploading') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status IN ('assigned','transferring','staged','encoding','verifying','uploading') THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0),
 			COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0),

@@ -41,6 +41,7 @@ function normalizeRouting(r?: NodeRoutingRules): NodeRoutingRules {
     allowed_library_ids: [...(r?.allowed_library_ids || [])],
     max_resolution_height: r?.max_resolution_height || 0,
     disabled_encoders: [...(r?.disabled_encoders || [])],
+    disable_prefetch: Boolean(r?.disable_prefetch),
   };
 }
 
@@ -290,6 +291,11 @@ function NodeCard({
                   {node.routing_rules.allowed_library_ids.length} Libs
                 </span>
               )}
+              {node.routing_rules?.disable_prefetch && (
+                <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-400">
+                  Prefetch Off
+                </span>
+              )}
             </div>
             <p className="mt-1 text-xs text-slate-400 tabular-nums">
               GPU Slots: {node.active_gpu ?? 0}/{node.capabilities.max_concurrent_gpu} · CPU Slots:{" "}
@@ -482,6 +488,25 @@ function NodeCard({
                   className="h-4 w-4 rounded border-slate-600 bg-slate-950"
                 />
                 <span>Pause when fullscreen application is active (Windows)</span>
+              </label>
+              <label className="flex items-start gap-2.5 rounded-lg border border-slate-800/80 bg-slate-950/60 p-2.5 text-xs text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={!routing.disable_prefetch}
+                  onChange={(e) =>
+                    setRouting({ ...routing, disable_prefetch: !e.target.checked })
+                  }
+                  className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-950 accent-indigo-500"
+                />
+                <span>
+                  <span className="font-medium text-slate-100">
+                    Prefetch next file while encoding
+                  </span>
+                  <span className="mt-0.5 block text-[11px] text-slate-400">
+                    Downloads 1 job ahead after uploads finish so the encoder stays busy with zero
+                    wait between files.
+                  </span>
+                </span>
               </label>
             </div>
 

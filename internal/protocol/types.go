@@ -73,6 +73,7 @@ const (
 	JobStatusPending      JobStatus = "pending"
 	JobStatusAssigned     JobStatus = "assigned"
 	JobStatusTransferring JobStatus = "transferring"
+	JobStatusStaged       JobStatus = "staged"
 	JobStatusEncoding     JobStatus = "encoding"
 	JobStatusVerifying    JobStatus = "verifying"
 	JobStatusUploading    JobStatus = "uploading"
@@ -107,6 +108,7 @@ type NodeRoutingRules struct {
 	AllowedLibraryIDs   []int64  `json:"allowed_library_ids"`
 	MaxResolutionHeight int      `json:"max_resolution_height"` // 0 = unlimited, 1080, 2160
 	DisabledEncoders    []string `json:"disabled_encoders"`
+	DisablePrefetch     bool     `json:"disable_prefetch,omitempty"`
 }
 
 // CourtesyRules governs automatic encoding pauses on desktop nodes.
@@ -294,6 +296,11 @@ type SkipReport struct {
 // FailReport is sent by a worker node when a job fails.
 type FailReport struct {
 	Error string `json:"error"`
+}
+
+// ReleaseReport is sent by a worker node when releasing an unstarted staged job back to pending.
+type ReleaseReport struct {
+	NodeID string `json:"node_id,omitempty"`
 }
 
 // NodeConfigUpdate pushes authoritative configuration from Controller to Node.

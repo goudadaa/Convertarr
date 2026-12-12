@@ -50,9 +50,33 @@ type StateSnapshot struct {
 }
 
 type activeJobEntry struct {
-	cancel    context.CancelFunc
-	pid       int
-	suspended bool
+	cancel              context.CancelFunc
+	pid                 int
+	suspended           bool
+	isPrefetch          bool
+	expectedOutputBytes int64
+}
+
+type stagedJob struct {
+	claim         *protocol.ClaimResponse
+	encoder       string
+	isGPU         bool
+	inputPath     string
+	scratchJobDir string
+	mapped        bool
+	ctx           context.Context
+	cancel        context.CancelFunc
+}
+
+type uploadTask struct {
+	jobID         int64
+	relativePath  string
+	outputPath    string
+	outputSize    int64
+	encoder       string
+	scratchJobDir string
+	ctx           context.Context
+	cancel        context.CancelFunc
 }
 
 type Worker struct {
@@ -61,29 +85,35 @@ type Worker struct {
 	httpClient   *http.Client
 	detectedCaps protocol.Capabilities
 
-	mu             sync.RWMutex
-	caps           protocol.Capabilities
-	rules          protocol.CourtesyRules
-	pathMappings   []protocol.PathMapping
-	routingRules   protocol.NodeRoutingRules
+	mu                sync.RWMutex
+	caps              protocol.Capabilities
+	rules             protocol.CourtesyRules
+	pathMappings      []protocol.PathMapping
+	routingRules      protocol.NodeRoutingRules
 	courtesyPaused    bool
 	manualPaused      bool
 	remotePaused      bool
 	updating          bool
 	courtesyReason    string
 	remotePauseReason string
-	connected      bool
-	activeGPU      int
-	activeCPU      int
-	activeJobs     map[int64]*activeJobEntry
-	onStateChange  func(StateSnapshot)
-	onRestart      func(exePath string)
-	runCtx         context.Context
+	connected         bool
+	activeGPU         int
+	activeCPU         int
+	activeJobs        map[int64]*activeJobEntry
+	stagedJob         *stagedJob
+	prefetching       bool
+	prefetchCancel    context.CancelFunc
+	uploadQueue       []*uploadTask
+	activeUpload      *uploadTask
+	onStateChange     func(StateSnapshot)
+	onRestart         func(exePath string)
+	runCtx            context.Context
 
-	wsMu    sync.Mutex
-	wsConn  *websocket.Conn
-	wsSend  chan protocol.NodeWSMessage
-	claimCh chan struct{}
+	wsMu           sync.Mutex
+	wsConn         *websocket.Conn
+	wsSend         chan protocol.NodeWSMessage
+	claimCh        chan struct{}
+	transferWakeCh chan struct{}
 
 	monitor *courtesy.Monitor
 }
@@ -105,11 +135,12 @@ func NewWorker(cfg Config) (*Worker, error) {
 	}
 
 	w := &Worker{
-		cfg:        cfg,
-		nodeID:     nodeID,
-		httpClient: &http.Client{Timeout: 0},
-		activeJobs: make(map[int64]*activeJobEntry),
-		claimCh:    make(chan struct{}, 4),
+		cfg:            cfg,
+		nodeID:         nodeID,
+		httpClient:     &http.Client{Timeout: 0},
+		activeJobs:     make(map[int64]*activeJobEntry),
+		claimCh:        make(chan struct{}, 4),
+		transferWakeCh: make(chan struct{}, 4),
 	}
 
 	if cfg.PreProbedCaps != nil {
@@ -241,13 +272,19 @@ func (w *Worker) emitState() {
 		w.mu.RUnlock()
 		return
 	}
+	activeCount := 0
+	for _, entry := range w.activeJobs {
+		if !entry.isPrefetch {
+			activeCount++
+		}
+	}
 	snap := StateSnapshot{
 		Connected:    w.connected,
 		Paused:       w.isPausedLocked(),
 		ManualPaused: w.manualPaused,
 		Updating:     w.updating,
 		PauseReason:  w.effectivePauseReasonLocked(),
-		ActiveJobs:   len(w.activeJobs),
+		ActiveJobs:   activeCount,
 		NodeName:     w.cfg.Name,
 	}
 	w.mu.RUnlock()
@@ -294,15 +331,18 @@ func (w *Worker) Run(ctx context.Context) error {
 	go w.monitor.Run(ctx)
 	go w.wsLoop(ctx)
 	go w.heartbeatLoop(ctx)
+	go w.transferLoop(ctx)
 	go w.claimLoop(ctx)
 
 	<-ctx.Done()
-	log.Printf("[node %s] shutting down; resuming and stopping active jobs...", w.cfg.Name)
+	log.Printf("[node %s] shutting down; releasing staged and stopping active jobs...", w.cfg.Name)
 	w.shutdownActiveJobs()
 	return nil
 }
 
 func (w *Worker) shutdownActiveJobs() {
+	w.releaseStagedAndPrefetch()
+
 	w.mu.Lock()
 	for _, entry := range w.activeJobs {
 		if entry.pid > 0 && entry.suspended {
@@ -572,6 +612,7 @@ func (w *Worker) handleIncomingWS(msg protocol.NodeWSMessage) {
 		}
 		if !nowPaused {
 			w.triggerClaim()
+			w.triggerTransfer()
 		}
 		w.emitState()
 
@@ -580,6 +621,29 @@ func (w *Worker) handleIncomingWS(msg protocol.NodeWSMessage) {
 			return
 		}
 		w.mu.Lock()
+		if w.stagedJob != nil && w.stagedJob.claim.Job.ID == msg.JobID {
+			sj := w.stagedJob
+			w.stagedJob = nil
+			delete(w.activeJobs, msg.JobID)
+			w.mu.Unlock()
+			sj.cancel()
+			_ = os.RemoveAll(sj.scratchJobDir)
+			w.emitState()
+			w.triggerTransfer()
+			return
+		}
+		for i, task := range w.uploadQueue {
+			if task.jobID == msg.JobID {
+				w.uploadQueue = append(w.uploadQueue[:i], w.uploadQueue[i+1:]...)
+				delete(w.activeJobs, msg.JobID)
+				w.mu.Unlock()
+				task.cancel()
+				_ = os.RemoveAll(task.scratchJobDir)
+				w.emitState()
+				w.triggerTransfer()
+				return
+			}
+		}
 		if entry, ok := w.activeJobs[msg.JobID]; ok {
 			if entry.pid > 0 && entry.suspended {
 				_ = courtesy.ResumeProcess(entry.pid)
@@ -616,9 +680,10 @@ func (w *Worker) performSelfUpdate(expectedSHA string) {
 	}
 
 	w.emitState()
+	w.releaseStagedAndPrefetch()
 	log.Printf("[updater] update requested; draining active jobs before swapping binary...")
 
-	// Wait gracefully for any active encodes to finish.
+	// Wait gracefully for any active encodes or queued uploads to finish.
 	for {
 		w.mu.RLock()
 		activeCount := len(w.activeJobs)
@@ -645,6 +710,7 @@ func (w *Worker) performSelfUpdate(expectedSHA string) {
 		w.mu.Unlock()
 		w.emitState()
 		w.triggerClaim()
+		w.triggerTransfer()
 		return
 	}
 
@@ -657,6 +723,7 @@ func (w *Worker) performSelfUpdate(expectedSHA string) {
 		w.mu.Unlock()
 		w.emitState()
 		w.triggerClaim()
+		w.triggerTransfer()
 		return
 	}
 
@@ -725,8 +792,62 @@ func (w *Worker) triggerClaim() {
 	}
 }
 
+func (w *Worker) triggerTransfer() {
+	select {
+	case w.transferWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (w *Worker) tryPopStagedIntoSlot() *stagedJob {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.stagedJob == nil || !w.connected || w.isPausedLocked() || w.updating {
+		return nil
+	}
+	sj := w.stagedJob
+	canGPU := w.caps.MaxConcurrentGPU > 0 && w.activeGPU < w.caps.MaxConcurrentGPU && (sj.encoder == "copy" || len(w.gpuCandidatesLocked()) > 0)
+	canCPU := w.caps.MaxConcurrentCPU > 0 && w.activeCPU < w.caps.MaxConcurrentCPU && (sj.encoder == "copy" || len(w.cpuCandidatesLocked()) > 0)
+
+	switch {
+	case sj.isGPU && canGPU:
+		w.activeGPU++
+	case !sj.isGPU && canCPU:
+		w.activeCPU++
+	case sj.encoder == "copy" && canGPU:
+		sj.isGPU = true
+		w.activeGPU++
+	case sj.encoder == "copy" && canCPU:
+		sj.isGPU = false
+		w.activeCPU++
+	default:
+		return nil
+	}
+
+	w.stagedJob = nil
+	if entry, ok := w.activeJobs[sj.claim.Job.ID]; ok {
+		entry.isPrefetch = false
+		entry.expectedOutputBytes = sj.claim.Job.SourceSizeBytes
+	}
+	return sj
+}
+
 func (w *Worker) tryClaimSlots(ctx context.Context) {
-	// Fill GPU slots before CPU slots.
+	// 1. Start an already-staged job immediately if its encoder slot is free.
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		sj := w.tryPopStagedIntoSlot()
+		if sj == nil {
+			break
+		}
+		go w.runEncodeAndQueueUpload(ctx, sj)
+		w.triggerTransfer()
+	}
+
+	// 2. Fill remaining GPU slots directly before CPU slots.
 	for {
 		if ctx.Err() != nil {
 			return
@@ -747,7 +868,7 @@ func (w *Worker) tryClaimSlots(ctx context.Context) {
 		go w.executeJob(ctx, claim, selectedEnc, true)
 	}
 
-	// Fill CPU slots (which can also pick up AV1 jobs if GPU is HEVC-only).
+	// 3. Fill remaining CPU slots (which can also pick up AV1 jobs if GPU is HEVC-only).
 	for {
 		if ctx.Err() != nil {
 			return
@@ -789,14 +910,7 @@ func filterDisabledEncoders(candidates, disabled []string) []string {
 	return out
 }
 
-func (w *Worker) reserveGPUSlot() ([]string, bool) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if !w.connected || w.isPausedLocked() || w.updating || w.activeGPU >= w.caps.MaxConcurrentGPU {
-		return nil, false
-	}
-
+func (w *Worker) gpuCandidatesLocked() []string {
 	var candidates []string
 	if w.detectedCaps.NVENC {
 		candidates = append(candidates, "hevc_nvenc")
@@ -810,7 +924,29 @@ func (w *Worker) reserveGPUSlot() ([]string, bool) {
 	if w.detectedCaps.AV1QSV {
 		candidates = append(candidates, "av1_qsv")
 	}
-	candidates = filterDisabledEncoders(candidates, w.routingRules.DisabledEncoders)
+	return filterDisabledEncoders(candidates, w.routingRules.DisabledEncoders)
+}
+
+func (w *Worker) cpuCandidatesLocked() []string {
+	var candidates []string
+	if w.detectedCaps.CPU {
+		candidates = append(candidates, "libx265")
+	}
+	if w.detectedCaps.AV1CPU {
+		candidates = append(candidates, "libsvtav1")
+	}
+	return filterDisabledEncoders(candidates, w.routingRules.DisabledEncoders)
+}
+
+func (w *Worker) reserveGPUSlot() ([]string, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if !w.connected || w.isPausedLocked() || w.updating || w.activeGPU >= w.caps.MaxConcurrentGPU {
+		return nil, false
+	}
+
+	candidates := w.gpuCandidatesLocked()
 	if len(candidates) == 0 {
 		return nil, false
 	}
@@ -826,14 +962,7 @@ func (w *Worker) reserveCPUSlot() ([]string, bool) {
 		return nil, false
 	}
 
-	var candidates []string
-	if w.detectedCaps.CPU {
-		candidates = append(candidates, "libx265")
-	}
-	if w.detectedCaps.AV1CPU {
-		candidates = append(candidates, "libsvtav1")
-	}
-	candidates = filterDisabledEncoders(candidates, w.routingRules.DisabledEncoders)
+	candidates := w.cpuCandidatesLocked()
 	if len(candidates) == 0 {
 		return nil, false
 	}
@@ -862,6 +991,29 @@ func (w *Worker) releaseSlot(isGPU bool) {
 	w.mu.Unlock()
 }
 
+func (w *Worker) effectiveScratchStorage() *protocol.NodeStorage {
+	st := MeasureScratchStorage(w.cfg.ScratchDir)
+	if st == nil {
+		return nil
+	}
+	var reserved int64
+	w.mu.RLock()
+	for _, entry := range w.activeJobs {
+		if !entry.isPrefetch && entry.expectedOutputBytes > 0 {
+			reserved += entry.expectedOutputBytes
+		}
+	}
+	w.mu.RUnlock()
+	if reserved > 0 {
+		if st.FreeBytes > reserved {
+			st.FreeBytes -= reserved
+		} else {
+			st.FreeBytes = 0
+		}
+	}
+	return st
+}
+
 func (w *Worker) claimJob(ctx context.Context, encoders []string) (*protocol.ClaimResponse, error) {
 	if len(encoders) == 0 {
 		return nil, nil
@@ -872,7 +1024,7 @@ func (w *Worker) claimJob(ctx context.Context, encoders []string) (*protocol.Cla
 	body, _ := json.Marshal(protocol.ClaimRequest{
 		Encoder:  encoders[0],
 		Encoders: encoders,
-		Storage:  MeasureScratchStorage(w.cfg.ScratchDir),
+		Storage:  w.effectiveScratchStorage(),
 	})
 	u := fmt.Sprintf("%s/api/nodes/%s/claim", strings.TrimRight(w.cfg.ControllerURL, "/"), url.PathEscape(w.nodeID))
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, bytes.NewReader(body))
@@ -908,19 +1060,25 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 	scratchJobDir := filepath.Join(w.cfg.ScratchDir, strconv.FormatInt(jobID, 10))
 
 	w.mu.Lock()
-	w.activeJobs[jobID] = &activeJobEntry{cancel: cancel}
+	w.activeJobs[jobID] = &activeJobEntry{
+		cancel:              cancel,
+		expectedOutputBytes: claim.Job.SourceSizeBytes,
+	}
 	w.mu.Unlock()
 	w.emitState()
 
+	delegated := false
 	defer func() {
-		cancel()
-		w.mu.Lock()
-		delete(w.activeJobs, jobID)
-		w.mu.Unlock()
-		w.releaseSlot(isGPU)
-		w.emitState()
-		_ = os.RemoveAll(scratchJobDir)
-		w.triggerClaim()
+		if !delegated {
+			cancel()
+			w.mu.Lock()
+			delete(w.activeJobs, jobID)
+			w.mu.Unlock()
+			w.releaseSlot(isGPU)
+			w.emitState()
+			_ = os.RemoveAll(scratchJobDir)
+			w.triggerClaim()
+		}
 	}()
 
 	// 1. Acquire source (mapped local path or HTTP Range download)
@@ -954,15 +1112,58 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 		w.reportFail(jobID, "create scratch dir: "+err.Error())
 		return
 	}
-	outputPath := filepath.Join(scratchJobDir, "output.mkv")
+
+	sj := &stagedJob{
+		claim:         claim,
+		encoder:       encoder,
+		isGPU:         isGPU,
+		inputPath:     inputPath,
+		scratchJobDir: scratchJobDir,
+		mapped:        mapped,
+		ctx:           jobCtx,
+		cancel:        cancel,
+	}
+	delegated = true
+
+	// Download finished (or mapped locally): wake transfer lane so next job can prefetch while encoding.
+	w.triggerTransfer()
+	w.runEncodeAndQueueUpload(parentCtx, sj)
+}
+
+func (w *Worker) runEncodeAndQueueUpload(parentCtx context.Context, sj *stagedJob) {
+	claim := sj.claim
+	jobID := claim.Job.ID
+	encoder := sj.encoder
+	outputPath := filepath.Join(sj.scratchJobDir, "output.mkv")
+
+	handedOffToUpload := false
+	defer func() {
+		if !handedOffToUpload {
+			sj.cancel()
+			w.mu.Lock()
+			delete(w.activeJobs, jobID)
+			w.mu.Unlock()
+			w.releaseSlot(sj.isGPU)
+			w.emitState()
+			_ = os.RemoveAll(sj.scratchJobDir)
+			w.triggerClaim()
+			w.triggerTransfer()
+		}
+	}()
+
+	// Ensure scratchJobDir exists for both cold-start and staged runs.
+	if err := os.MkdirAll(sj.scratchJobDir, 0o755); err != nil {
+		w.reportFail(jobID, "create scratch dir: "+err.Error())
+		return
+	}
 
 	// 2. Encode with FFmpeg (detecting black bars first when enabled)
 	var cropFilter string
 	if claim.CropBlackBars && !claim.Job.StreamMap.VideoCopy {
 		var cropErr error
 		cropFilter, cropErr = media.DetectCrop(
-			jobCtx,
-			inputPath,
+			sj.ctx,
+			sj.inputPath,
 			claim.Job.DurationSec,
 			claim.Job.StreamMap.VideoWidth,
 			claim.Job.StreamMap.VideoHeight,
@@ -978,7 +1179,7 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 		}
 	}
 
-	args, err := media.BuildEncodeArgsWithOptions(inputPath, outputPath, claim.Job.StreamMap, media.EncodeOptions{
+	args, err := media.BuildEncodeArgsWithOptions(sj.inputPath, outputPath, claim.Job.StreamMap, media.EncodeOptions{
 		Encoder:            encoder,
 		Tier:               claim.QualityTier,
 		CustomQuality:      claim.CustomQuality,
@@ -997,11 +1198,8 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 	}
 
 	w.sendJobProgress(jobID, protocol.JobStatusEncoding, 0, 0, 0, encoder)
-	if err := w.runFFmpeg(jobCtx, jobID, encoder, claim.Job.DurationSec, args); err != nil {
-		if parentCtx.Err() != nil {
-			return
-		}
-		if errors.Is(err, context.Canceled) {
+	if err := w.runFFmpeg(sj.ctx, jobID, encoder, claim.Job.DurationSec, args); err != nil {
+		if parentCtx.Err() != nil || errors.Is(err, context.Canceled) {
 			return
 		}
 		w.reportFail(jobID, err.Error())
@@ -1010,7 +1208,7 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 
 	// 3. Post-encode guardrail verification
 	w.sendJobProgress(jobID, protocol.JobStatusVerifying, 100, 0, 0, encoder)
-	if _, err := media.VerifyOutput(jobCtx, outputPath, claim.Job.DurationSec); err != nil {
+	if _, err := media.VerifyOutput(sj.ctx, outputPath, claim.Job.DurationSec); err != nil {
 		w.reportFail(jobID, "verification failed: "+err.Error())
 		return
 	}
@@ -1037,18 +1235,284 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 		}
 	}
 
-	// 4. Upload output.mkv for atomic commit
-	w.sendTransferProgress(jobID, protocol.JobStatusUploading, TransferProgress{TotalBytes: outInfo.Size()}, encoder)
-	if err := UploadResultWithProgress(jobCtx, w.httpClient, w.cfg.ControllerURL, w.cfg.APIKey, jobID, outputPath, encoder, func(p TransferProgress) {
-		w.sendTransferProgress(jobID, protocol.JobStatusUploading, p, encoder)
-	}); err != nil {
-		if jobCtx.Err() != nil {
+	// Free downloaded input immediately before background upload.
+	if !sj.mapped && sj.inputPath != "" {
+		_ = os.Remove(sj.inputPath)
+	}
+
+	task := &uploadTask{
+		jobID:         jobID,
+		relativePath:  claim.Job.RelativePath,
+		outputPath:    outputPath,
+		outputSize:    outInfo.Size(),
+		encoder:       encoder,
+		scratchJobDir: sj.scratchJobDir,
+		ctx:           sj.ctx,
+		cancel:        sj.cancel,
+	}
+
+	w.mu.Lock()
+	if entry, ok := w.activeJobs[jobID]; ok {
+		entry.expectedOutputBytes = 0
+	}
+	w.uploadQueue = append(w.uploadQueue, task)
+	w.mu.Unlock()
+
+	handedOffToUpload = true
+	w.releaseSlot(sj.isGPU)
+	w.emitState()
+	w.triggerClaim()
+	w.triggerTransfer()
+}
+
+func (w *Worker) transferLoop(ctx context.Context) {
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		w.runTransferStep(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-w.transferWakeCh:
+		}
+	}
+}
+
+func (w *Worker) runTransferStep(ctx context.Context) {
+	// Priority 1: drain finished uploads first so disk space & completed jobs commit promptly.
+	for {
+		if ctx.Err() != nil {
 			return
 		}
-		w.reportFail(jobID, "upload result failed: "+err.Error())
+		if !w.runNextUpload(ctx) {
+			break
+		}
+	}
+
+	// Priority 2: prefetch 1 job ahead only when upload queue is empty.
+	if ctx.Err() == nil {
+		w.tryPrefetchNext(ctx)
+	}
+}
+
+func (w *Worker) runNextUpload(ctx context.Context) bool {
+	w.mu.Lock()
+	if len(w.uploadQueue) == 0 {
+		w.mu.Unlock()
+		return false
+	}
+	task := w.uploadQueue[0]
+	w.uploadQueue = w.uploadQueue[1:]
+	w.activeUpload = task
+	w.mu.Unlock()
+
+	defer func() {
+		task.cancel()
+		w.mu.Lock()
+		if w.activeUpload == task {
+			w.activeUpload = nil
+		}
+		delete(w.activeJobs, task.jobID)
+		w.mu.Unlock()
+		_ = os.RemoveAll(task.scratchJobDir)
+		w.emitState()
+		w.triggerClaim()
+	}()
+
+	if task.ctx.Err() != nil || ctx.Err() != nil {
+		return true
+	}
+
+	w.sendTransferProgress(task.jobID, protocol.JobStatusUploading, TransferProgress{TotalBytes: task.outputSize}, task.encoder)
+	err := UploadResultWithProgress(task.ctx, w.httpClient, w.cfg.ControllerURL, w.cfg.APIKey, task.jobID, task.outputPath, task.encoder, func(p TransferProgress) {
+		w.sendTransferProgress(task.jobID, protocol.JobStatusUploading, p, task.encoder)
+	})
+	if err != nil {
+		if task.ctx.Err() == nil && ctx.Err() == nil {
+			w.reportFail(task.jobID, "upload result failed: "+err.Error())
+		}
+		return true
+	}
+	log.Printf("[node %s] job %d completed (%s)", w.cfg.Name, task.jobID, task.relativePath)
+	return true
+}
+
+func (w *Worker) tryPrefetchNext(ctx context.Context) {
+	w.mu.Lock()
+	if !w.connected || w.isPausedLocked() || w.updating || w.routingRules.DisablePrefetch {
+		w.mu.Unlock()
 		return
 	}
-	log.Printf("[node %s] job %d completed (%s)", w.cfg.Name, jobID, claim.Job.RelativePath)
+	if w.stagedJob != nil || w.prefetching || len(w.uploadQueue) > 0 || w.activeUpload != nil {
+		w.mu.Unlock()
+		return
+	}
+	var encs []string
+	var isGPU bool
+	switch {
+	case w.caps.MaxConcurrentGPU > 0 && w.activeGPU >= w.caps.MaxConcurrentGPU:
+		if gpuEncs := w.gpuCandidatesLocked(); len(gpuEncs) > 0 {
+			encs = gpuEncs
+			isGPU = true
+		}
+	case w.caps.MaxConcurrentCPU > 0 && w.activeCPU >= w.caps.MaxConcurrentCPU:
+		if cpuEncs := w.cpuCandidatesLocked(); len(cpuEncs) > 0 {
+			encs = cpuEncs
+			isGPU = false
+		}
+	}
+	if len(encs) == 0 {
+		w.mu.Unlock()
+		return
+	}
+
+	pfCtx, pfCancel := context.WithCancel(ctx)
+	w.prefetching = true
+	w.prefetchCancel = pfCancel
+	mappings := append([]protocol.PathMapping(nil), w.pathMappings...)
+	w.mu.Unlock()
+
+	clearPrefetchFlag := func() {
+		pfCancel()
+		w.mu.Lock()
+		w.prefetching = false
+		w.prefetchCancel = nil
+		w.mu.Unlock()
+	}
+
+	claim, err := w.claimJob(pfCtx, encs)
+	if err != nil || claim == nil {
+		clearPrefetchFlag()
+		return
+	}
+
+	selectedEnc := claim.Encoder
+	if selectedEnc == "" {
+		selectedEnc = encs[0]
+	}
+	jobID := claim.Job.ID
+	scratchJobDir := filepath.Join(w.cfg.ScratchDir, strconv.FormatInt(jobID, 10))
+	jobCtx, jobCancel := context.WithCancel(ctx)
+
+	w.mu.Lock()
+	w.activeJobs[jobID] = &activeJobEntry{
+		cancel:     jobCancel,
+		isPrefetch: true,
+	}
+	w.mu.Unlock()
+
+	shouldAbort := func() bool {
+		if pfCtx.Err() != nil || jobCtx.Err() != nil || ctx.Err() != nil {
+			return true
+		}
+		w.mu.RLock()
+		updating := w.updating
+		w.mu.RUnlock()
+		return updating
+	}
+
+	abortPrefetch := func() {
+		jobCancel()
+		w.mu.Lock()
+		delete(w.activeJobs, jobID)
+		w.prefetching = false
+		w.prefetchCancel = nil
+		w.mu.Unlock()
+		pfCancel()
+		_ = os.RemoveAll(scratchJobDir)
+		w.releaseJob(jobID)
+		w.emitState()
+	}
+
+	inputPath, mapped := ResolveMappedPath(claim.SourceFullPath, mappings, claim.Job.SourceSizeBytes)
+	if !mapped {
+		w.sendTransferProgress(jobID, protocol.JobStatusTransferring, TransferProgress{TotalBytes: claim.Job.SourceSizeBytes}, selectedEnc)
+		var dlErr error
+		for attempt := 1; attempt <= 2; attempt++ {
+			dlCtx, dlCancel := context.WithCancel(jobCtx)
+			stopFwd := context.AfterFunc(pfCtx, dlCancel)
+			inputPath, dlErr = DownloadSourceWithProgress(dlCtx, w.httpClient, w.cfg.ControllerURL, w.cfg.APIKey, jobID, scratchJobDir, claim.Job.SourceSizeBytes, func(p TransferProgress) {
+				w.sendTransferProgress(jobID, protocol.JobStatusTransferring, p, selectedEnc)
+			})
+			stopFwd()
+			dlCancel()
+			if dlErr == nil {
+				break
+			}
+			if shouldAbort() {
+				abortPrefetch()
+				return
+			}
+			time.Sleep(time.Second)
+		}
+		if dlErr != nil {
+			if shouldAbort() {
+				abortPrefetch()
+				return
+			}
+			jobCancel()
+			w.mu.Lock()
+			delete(w.activeJobs, jobID)
+			w.prefetching = false
+			w.prefetchCancel = nil
+			w.mu.Unlock()
+			pfCancel()
+			_ = os.RemoveAll(scratchJobDir)
+			w.reportFail(jobID, "download source failed: "+dlErr.Error())
+			w.emitState()
+			return
+		}
+	}
+
+	if shouldAbort() {
+		abortPrefetch()
+		return
+	}
+
+	sj := &stagedJob{
+		claim:         claim,
+		encoder:       selectedEnc,
+		isGPU:         isGPU,
+		inputPath:     inputPath,
+		scratchJobDir: scratchJobDir,
+		mapped:        mapped,
+		ctx:           jobCtx,
+		cancel:        jobCancel,
+	}
+
+	w.mu.Lock()
+	w.stagedJob = sj
+	w.prefetching = false
+	w.prefetchCancel = nil
+	w.mu.Unlock()
+	pfCancel()
+
+	w.sendJobProgress(jobID, protocol.JobStatusStaged, 100, 0, 0, selectedEnc)
+	w.emitState()
+	w.triggerClaim()
+}
+
+func (w *Worker) releaseStagedAndPrefetch() {
+	w.mu.Lock()
+	pfCancel := w.prefetchCancel
+	sj := w.stagedJob
+	w.stagedJob = nil
+	if sj != nil {
+		delete(w.activeJobs, sj.claim.Job.ID)
+	}
+	w.mu.Unlock()
+
+	if pfCancel != nil {
+		pfCancel()
+	}
+	if sj != nil {
+		sj.cancel()
+		_ = os.RemoveAll(sj.scratchJobDir)
+		w.releaseJob(sj.claim.Job.ID)
+		w.emitState()
+	}
 }
 
 func (w *Worker) runFFmpeg(ctx context.Context, jobID int64, encoder string, durationSec float64, args []string) error {
@@ -1161,6 +1625,23 @@ func (w *Worker) reportSkip(jobID int64, reason string) {
 
 func (w *Worker) reportFail(jobID int64, errMsg string) {
 	w.postJobJSON(jobID, "fail", protocol.FailReport{Error: errMsg})
+}
+
+func (w *Worker) releaseJob(jobID int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	data, _ := json.Marshal(protocol.ReleaseReport{NodeID: w.nodeID})
+	u := fmt.Sprintf("%s/api/jobs/%d/release", strings.TrimRight(w.cfg.ControllerURL, "/"), jobID)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(data))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Authorization", "Bearer "+w.cfg.APIKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := w.httpClient.Do(req)
+	if err == nil {
+		resp.Body.Close()
+	}
 }
 
 func (w *Worker) postJobJSON(jobID int64, action string, payload any) {

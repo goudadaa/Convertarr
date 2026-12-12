@@ -220,7 +220,7 @@ func (s *Scanner) processFile(
 				return false, true
 			}
 			return false, false
-		case protocol.JobStatusAssigned, protocol.JobStatusTransferring,
+		case protocol.JobStatusAssigned, protocol.JobStatusTransferring, protocol.JobStatusStaged,
 			protocol.JobStatusEncoding, protocol.JobStatusVerifying, protocol.JobStatusUploading:
 			return false, false
 		case protocol.JobStatusCompleted, protocol.JobStatusSkipped:

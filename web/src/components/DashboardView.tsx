@@ -215,12 +215,15 @@ export function DashboardView({
             <div className="space-y-3">
               {activeJobs.map((job) => {
                 const isDownload = job.status === "transferring";
+                const isStaged = job.status === "staged";
                 const isUpload = job.status === "uploading";
                 const isTransfer = isDownload || isUpload;
                 const isVerifying = job.status === "verifying";
 
                 const stageLabel = isDownload
                   ? "Downloading"
+                  : isStaged
+                  ? "Staged (Ready)"
                   : isUpload
                   ? "Uploading"
                   : isVerifying
@@ -231,6 +234,8 @@ export function DashboardView({
 
                 const stageBadgeClass = isDownload
                   ? "bg-sky-500/15 text-sky-300"
+                  : isStaged
+                  ? "bg-teal-500/15 text-teal-300"
                   : isUpload
                   ? "bg-emerald-500/15 text-emerald-300"
                   : isVerifying
@@ -239,6 +244,8 @@ export function DashboardView({
 
                 const barClass = isDownload
                   ? "from-sky-500 to-cyan-400"
+                  : isStaged
+                  ? "from-teal-500 to-cyan-400"
                   : isUpload
                   ? "from-emerald-500 to-teal-400"
                   : isVerifying
@@ -286,12 +293,18 @@ export function DashboardView({
                           )}
                         </span>
                         <span className="font-mono text-slate-400">
-                          {isTransfer
-                            ? formatSpeed(job.transfer_bytes_per_sec ?? 0)
-                            : job.fps > 0
-                            ? `${job.fps.toFixed(1)} fps`
-                            : "—"}
-                          {" · "}ETA {job.eta_sec > 0 ? formatDuration(job.eta_sec) : "—"}
+                          {isStaged ? (
+                            "Ready for encoder"
+                          ) : (
+                            <>
+                              {isTransfer
+                                ? formatSpeed(job.transfer_bytes_per_sec ?? 0)
+                                : job.fps > 0
+                                ? `${job.fps.toFixed(1)} fps`
+                                : "—"}
+                              {" · "}ETA {job.eta_sec > 0 ? formatDuration(job.eta_sec) : "—"}
+                            </>
+                          )}
                         </span>
                       </div>
                       <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">

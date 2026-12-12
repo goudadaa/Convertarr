@@ -9,6 +9,7 @@ export type JobStatus =
   | "pending"
   | "assigned"
   | "transferring"
+  | "staged"
   | "encoding"
   | "verifying"
   | "uploading"
@@ -32,6 +33,7 @@ export interface NodeRoutingRules {
   allowed_library_ids: number[];
   max_resolution_height: number;
   disabled_encoders: string[];
+  disable_prefetch?: boolean;
 }
 
 export interface CourtesyRules {

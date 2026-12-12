@@ -156,6 +156,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/jobs/{id}/result", s.auth.RequireNodeAuth(s.handleUploadResult))
 	mux.HandleFunc("POST /api/jobs/{id}/skip", s.auth.RequireNodeAuth(s.handleNodeSkipJob))
 	mux.HandleFunc("POST /api/jobs/{id}/fail", s.auth.RequireNodeAuth(s.handleNodeFailJob))
+	mux.HandleFunc("POST /api/jobs/{id}/release", s.auth.RequireNodeAuth(s.handleNodeReleaseJob))
 
 	// LAN Pairing & 1-Click Bootstrap
 	mux.HandleFunc("POST /api/pair/request", s.handlePairRequest)
@@ -882,6 +883,28 @@ func (s *Server) handleNodeFailJob(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := s.repo.FailJob(id, req.Error)
 	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.hub.EmitJobUpdate(job)
+	s.hub.EmitStatsUpdate()
+	writeJSON(w, http.StatusOK, job)
+}
+
+func (s *Server) handleNodeReleaseJob(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid job id")
+		return
+	}
+	var req protocol.ReleaseReport
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	job, err := s.repo.ReleaseJob(id, req.NodeID)
+	if err != nil {
+		if errors.Is(err, database.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, "job not found")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

@@ -428,3 +428,80 @@ func TestLegacySchemaMigration(t *testing.T) {
 		t.Fatalf("expected VideoCopy job to claim with encoder='copy', got job=%+v enc=%q err=%v", claimed, enc, err)
 	}
 }
+
+func TestStagedStatusAndReleaseJob(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := NewRepository(db)
+	lib := &protocol.Library{
+		Name:       "TV",
+		SourcePath: "/media/tv",
+		OutputMode: protocol.OutputModeOverwrite,
+		Enabled:    true,
+	}
+	if err := repo.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.UpsertNodeRegistration("node-a", "NodeA", "linux", "amd64", protocol.Capabilities{CPU: true, MaxConcurrentCPU: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	j1, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID:    lib.ID,
+		RelativePath: "ep1.mkv",
+		StreamMap:    protocol.StreamMap{VideoIndex: 0},
+		Status:       protocol.JobStatusPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j2, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID:    lib.ID,
+		RelativePath: "ep2.mkv",
+		StreamMap:    protocol.StreamMap{VideoIndex: 0},
+		Status:       protocol.JobStatusPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c1, _, _, err := repo.ClaimNextPendingJob("node-a", []string{"libx265"}, 0, 0, nil, protocol.NodeRoutingRules{})
+	if err != nil || c1.ID != j1.ID {
+		t.Fatalf("expected claim j1, got %+v err=%v", c1, err)
+	}
+	if _, err := repo.UpdateJobProgress(j1.ID, "node-a", protocol.JobStatusEncoding, 40, 30, 12, "libx265"); err != nil {
+		t.Fatal(err)
+	}
+
+	c2, _, _, err := repo.ClaimNextPendingJob("node-a", []string{"libx265"}, 0, 0, nil, protocol.NodeRoutingRules{})
+	if err != nil || c2.ID != j2.ID {
+		t.Fatalf("expected claim j2, got %+v err=%v", c2, err)
+	}
+	if _, err := repo.UpdateJobProgress(j2.ID, "node-a", protocol.JobStatusStaged, 100, 0, 0, "libx265"); err != nil {
+		t.Fatal(err)
+	}
+
+	active, err := repo.ListActiveJobs()
+	if err != nil || len(active) != 2 {
+		t.Fatalf("expected 2 active jobs including staged, got %+v err=%v", active, err)
+	}
+	stats, err := repo.GetDashboardStats()
+	if err != nil || stats.ActiveCount != 2 {
+		t.Fatalf("expected stats.ActiveCount=2, got %+v err=%v", stats, err)
+	}
+
+	// Releasing j2 resets it cleanly to pending with retry_count=0
+	released, err := repo.ReleaseJob(j2.ID, "node-a")
+	if err != nil || released.Status != protocol.JobStatusPending || released.AssignedNodeID != "" || released.RetryCount != 0 {
+		t.Fatalf("unexpected released job: %+v err=%v", released, err)
+	}
+	// Releasing an actively encoding job must be a no-op
+	unchanged, err := repo.ReleaseJob(j1.ID, "node-a")
+	if err != nil || unchanged.Status != protocol.JobStatusEncoding {
+		t.Fatalf("expected encoding job not to be released, got %+v err=%v", unchanged, err)
+	}
+}

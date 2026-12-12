@@ -60,6 +60,7 @@ const EMPTY_STATS: DashboardStats = {
 const ACTIVE_STATUSES = new Set([
   "assigned",
   "transferring",
+  "staged",
   "encoding",
   "verifying",
   "uploading",

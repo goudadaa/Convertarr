@@ -660,3 +660,84 @@ func TestQueueOrderEndpoint(t *testing.T) {
 	}
 }
 
+func TestReleaseEndpointForStagedJob(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := database.NewRepository(db)
+	hub := NewHub(repo)
+	sc := scanner.NewScanner(repo, hub)
+	srv := NewServer(repo, hub, sc, "rel-secret", "")
+	defer srv.pauseMgr.Stop()
+
+	srcDir := t.TempDir()
+	lib := &protocol.Library{
+		Name:       "Movies",
+		SourcePath: srcDir,
+		OutputMode: protocol.OutputModeOverwrite,
+		Enabled:    true,
+	}
+	if err := repo.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID:    lib.ID,
+		RelativePath: "film.mkv",
+		StreamMap:    protocol.StreamMap{VideoIndex: 0},
+		Status:       protocol.JobStatusPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, nid := range []string{"node-1", "node-2"} {
+		if _, err := repo.UpsertNodeRegistration(nid, nid, "linux", "amd64", protocol.Capabilities{CPU: true, MaxConcurrentCPU: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	claimReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/nodes/node-1/claim", strings.NewReader(`{"encoder":"libx265"}`))
+	claimReq.Header.Set("Authorization", "Bearer rel-secret")
+	claimResp, err := http.DefaultClient.Do(claimReq)
+	if err != nil || claimResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected claim 200 for node-1, got %v err=%v", claimResp, err)
+	}
+	var cr protocol.ClaimResponse
+	_ = json.NewDecoder(claimResp.Body).Decode(&cr)
+	claimResp.Body.Close()
+
+	if _, err := repo.UpdateJobProgress(cr.Job.ID, "node-1", protocol.JobStatusStaged, 100, 0, 0, "libx265"); err != nil {
+		t.Fatal(err)
+	}
+
+	relReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/jobs/%d/release", ts.URL, cr.Job.ID), strings.NewReader(`{"node_id":"node-1"}`))
+	relReq.Header.Set("Authorization", "Bearer rel-secret")
+	relReq.Header.Set("Content-Type", "application/json")
+	relResp, err := http.DefaultClient.Do(relReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var released protocol.Job
+	_ = json.NewDecoder(relResp.Body).Decode(&released)
+	relResp.Body.Close()
+	if relResp.StatusCode != http.StatusOK || released.Status != protocol.JobStatusPending || released.AssignedNodeID != "" {
+		t.Fatalf("unexpected release response (%d): %+v", relResp.StatusCode, released)
+	}
+
+	// node-2 can now claim the released job
+	claim2Req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/nodes/node-2/claim", strings.NewReader(`{"encoder":"libx265"}`))
+	claim2Req.Header.Set("Authorization", "Bearer rel-secret")
+	claim2Resp, err := http.DefaultClient.Do(claim2Req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim2Resp.Body.Close()
+	if claim2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected node-2 to claim released job (200), got %d", claim2Resp.StatusCode)
+	}
+}
+

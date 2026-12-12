@@ -21,6 +21,7 @@ interface JobsViewProps {
 const ACTIVE_STATUSES = new Set<JobStatus>([
   "assigned",
   "transferring",
+  "staged",
   "encoding",
   "verifying",
   "uploading",
@@ -435,6 +436,7 @@ function StatusBadge({ status }: { status: JobStatus }) {
     pending: "bg-sky-500/15 text-sky-300",
     assigned: "bg-indigo-500/15 text-indigo-300",
     transferring: "bg-sky-500/20 text-sky-200",
+    staged: "bg-teal-500/20 text-teal-200",
     encoding: "bg-indigo-500/25 text-indigo-200",
     verifying: "bg-violet-500/20 text-violet-200",
     uploading: "bg-emerald-500/20 text-emerald-200",
@@ -445,6 +447,8 @@ function StatusBadge({ status }: { status: JobStatus }) {
   const label =
     status === "transferring"
       ? "Downloading"
+      : status === "staged"
+      ? "Staged (Ready)"
       : status === "uploading"
       ? "Uploading"
       : status;
