@@ -11,7 +11,9 @@ import type {
   NodeRoutingRules,
   PathMapping,
   PendingPair,
+  PerformanceReport,
   QueueSortOrder,
+  ReportRange,
   UpdateStatus,
 } from "./types";
 
@@ -149,6 +151,29 @@ export const api = {
     request<Job>(`/api/jobs/${id}/override-skip`, { method: "POST" }),
   deleteJob: (id: number) =>
     request<{ deleted: boolean }>(`/api/jobs/${id}`, { method: "DELETE" }),
+
+  getPerformanceReport: (params: {
+    range: ReportRange;
+    node_id?: string;
+    library_id?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set("range", params.range);
+    if (params.node_id) qs.set("node_id", params.node_id);
+    if (params.library_id) qs.set("library_id", String(params.library_id));
+    return request<PerformanceReport>(`/api/reports/performance?${qs.toString()}`);
+  },
+  exportPerformanceReportURL: (params: {
+    range: ReportRange;
+    node_id?: string;
+    library_id?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set("range", params.range);
+    if (params.node_id) qs.set("node_id", params.node_id);
+    if (params.library_id) qs.set("library_id", String(params.library_id));
+    return `/api/reports/export.csv?${qs.toString()}`;
+  },
 };
 
 export function uiWebSocketURL(): string {

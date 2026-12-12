@@ -294,12 +294,23 @@ type ClaimResponse struct {
 
 // SkipReport is sent by a worker node when post-encode verification skips committing.
 type SkipReport struct {
-	Reason string `json:"reason"`
+	Reason      string  `json:"reason"`
+	NodeID      string  `json:"node_id,omitempty"`
+	EncoderUsed string  `json:"encoder_used,omitempty"`
+	DownloadSec float64 `json:"download_sec,omitempty"`
+	EncodeSec   float64 `json:"encode_sec,omitempty"`
+	AvgFPS      float64 `json:"avg_fps,omitempty"`
 }
 
 // FailReport is sent by a worker node when a job fails.
 type FailReport struct {
-	Error string `json:"error"`
+	Error       string  `json:"error"`
+	NodeID      string  `json:"node_id,omitempty"`
+	EncoderUsed string  `json:"encoder_used,omitempty"`
+	DownloadSec float64 `json:"download_sec,omitempty"`
+	EncodeSec   float64 `json:"encode_sec,omitempty"`
+	UploadSec   float64 `json:"upload_sec,omitempty"`
+	AvgFPS      float64 `json:"avg_fps,omitempty"`
 }
 
 // ReleaseReport is sent by a worker node when releasing an unstarted staged job back to pending.
@@ -449,4 +460,112 @@ type UIWSMessage struct {
 	UpdateStatus   *UpdateStatus      `json:"update_status,omitempty"`
 	ClusterPause   *ClusterPauseState `json:"cluster_pause,omitempty"`
 	QueueSortOrder QueueSortOrder     `json:"queue_sort_order,omitempty"`
+}
+
+// JobRunRecord stores per-attempt telemetry for completed, skipped, and failed jobs.
+type JobRunRecord struct {
+	ID              int64     `json:"id"`
+	JobID           int64     `json:"job_id"`
+	LibraryID       int64     `json:"library_id"`
+	LibraryName     string    `json:"library_name,omitempty"`
+	NodeID          string    `json:"node_id"`
+	NodeName        string    `json:"node_name,omitempty"`
+	RelativePath    string    `json:"relative_path"`
+	EncoderUsed     string    `json:"encoder_used"`
+	SourceCodec     string    `json:"source_codec"`
+	VideoHeight     int       `json:"video_height"`
+	ResolutionTier  string    `json:"resolution_tier"`
+	DurationSec     float64   `json:"duration_sec"`
+	SourceSizeBytes int64     `json:"source_size_bytes"`
+	OutputSizeBytes int64     `json:"output_size_bytes"`
+	SavedBytes      int64     `json:"saved_bytes"`
+	SavingsPercent  float64   `json:"savings_percent"`
+	DownloadSec     float64   `json:"download_sec"`
+	EncodeSec       float64   `json:"encode_sec"`
+	UploadSec       float64   `json:"upload_sec"`
+	AvgFPS          float64   `json:"avg_fps"`
+	RealtimeSpeed   float64   `json:"realtime_speed"`
+	Outcome         string    `json:"outcome"` // completed, skipped, failed
+	Reason          string    `json:"reason,omitempty"`
+	CompletedAt     time.Time `json:"completed_at"`
+}
+
+// ReportSummary aggregates overall performance metrics for a filtered time window.
+type ReportSummary struct {
+	CompletedCount     int     `json:"completed_count"`
+	SkippedCount       int     `json:"skipped_count"`
+	FailedCount        int     `json:"failed_count"`
+	FailureRatePercent float64 `json:"failure_rate_percent"`
+	TotalSourceBytes   int64   `json:"total_source_bytes"`
+	TotalOutputBytes   int64   `json:"total_output_bytes"`
+	TotalSavedBytes    int64   `json:"total_saved_bytes"`
+	AvgSavingsPercent  float64 `json:"avg_savings_percent"`
+	TotalMediaSec      float64 `json:"total_media_sec"`
+	TotalDownloadSec   float64 `json:"total_download_sec"`
+	TotalEncodeSec     float64 `json:"total_encode_sec"`
+	TotalUploadSec     float64 `json:"total_upload_sec"`
+	WeightedAvgFPS     float64 `json:"weighted_avg_fps"`
+	AvgRealtimeSpeed   float64 `json:"avg_realtime_speed"`
+}
+
+// NodePerformanceRow aggregates performance, savings, and transfer vs encode timing for a node.
+type NodePerformanceRow struct {
+	NodeID             string     `json:"node_id"`
+	NodeName           string     `json:"node_name"`
+	OS                 string     `json:"os,omitempty"`
+	Arch               string     `json:"arch,omitempty"`
+	Status             NodeStatus `json:"status,omitempty"`
+	CompletedCount     int        `json:"completed_count"`
+	SkippedCount       int        `json:"skipped_count"`
+	FailedCount        int        `json:"failed_count"`
+	FailureRatePercent float64    `json:"failure_rate_percent"`
+	TotalSourceBytes   int64      `json:"total_source_bytes"`
+	TotalOutputBytes   int64      `json:"total_output_bytes"`
+	TotalSavedBytes    int64      `json:"total_saved_bytes"`
+	AvgSavingsPercent  float64    `json:"avg_savings_percent"`
+	TotalMediaSec      float64    `json:"total_media_sec"`
+	TotalDownloadSec   float64    `json:"total_download_sec"`
+	TotalEncodeSec     float64    `json:"total_encode_sec"`
+	TotalUploadSec     float64    `json:"total_upload_sec"`
+	AvgDownloadSec     float64    `json:"avg_download_sec"`
+	AvgEncodeSec       float64    `json:"avg_encode_sec"`
+	AvgUploadSec       float64    `json:"avg_upload_sec"`
+	AvgFPS             float64    `json:"avg_fps"`
+	RealtimeSpeed      float64    `json:"realtime_speed"`
+	TimedJobCount      int        `json:"timed_job_count"`
+}
+
+// EncoderResolutionRow compares encoder speed and compression per resolution tier.
+type EncoderResolutionRow struct {
+	Encoder           string  `json:"encoder"`
+	ResolutionTier    string  `json:"resolution_tier"`
+	CompletedCount    int     `json:"completed_count"`
+	TotalSavedBytes   int64   `json:"total_saved_bytes"`
+	AvgSavingsPercent float64 `json:"avg_savings_percent"`
+	AvgFPS            float64 `json:"avg_fps"`
+	RealtimeSpeed     float64 `json:"realtime_speed"`
+	AvgEncodeSec      float64 `json:"avg_encode_sec"`
+	TimedJobCount     int     `json:"timed_job_count"`
+}
+
+// DailyThroughputPoint aggregates daily completed/failed jobs and reclaimed space.
+type DailyThroughputPoint struct {
+	Date           string `json:"date"`
+	CompletedCount int    `json:"completed_count"`
+	FailedCount    int    `json:"failed_count"`
+	SavedBytes     int64  `json:"saved_bytes"`
+	SourceBytes    int64  `json:"source_bytes"`
+	OutputBytes    int64  `json:"output_bytes"`
+}
+
+// PerformanceReport is returned by GET /api/reports/performance.
+type PerformanceReport struct {
+	Range      string                 `json:"range"`
+	NodeID     string                 `json:"node_id,omitempty"`
+	LibraryID  int64                  `json:"library_id,omitempty"`
+	Summary    ReportSummary          `json:"summary"`
+	Nodes      []NodePerformanceRow   `json:"nodes"`
+	Encoders   []EncoderResolutionRow `json:"encoders"`
+	Daily      []DailyThroughputPoint `json:"daily"`
+	RecentRuns []JobRunRecord         `json:"recent_runs"`
 }

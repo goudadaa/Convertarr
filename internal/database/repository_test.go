@@ -656,3 +656,121 @@ func TestNodePriorityOverflowAndLibraryAllowedNodes(t *testing.T) {
 		t.Fatalf("expected MinQueueDepth=3 to claim earliest remaining job %d once 3 pending jobs exist, got %+v err=%v", j3.ID, cMinQ, err)
 	}
 }
+
+func TestPerformanceReportsAndLegacyFallback(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := NewRepository(db)
+	lib1 := &protocol.Library{Name: "Movies", SourcePath: "/media/movies", OutputMode: protocol.OutputModeOverwrite, Enabled: true}
+	lib2 := &protocol.Library{Name: "Shows", SourcePath: "/media/shows", OutputMode: protocol.OutputModeOverwrite, Enabled: true}
+	if err := repo.CreateLibrary(lib1); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.CreateLibrary(lib2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.UpsertNodeRegistration("rtx", "RTX-4070", "windows", "amd64", protocol.Capabilities{NVENC: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.UpsertNodeRegistration("qsv", "Proxmox-QSV", "linux", "amd64", protocol.Capabilities{QSV: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Seed 1 legacy completed job (no job_runs row) from 48 hours ago
+	legacyJob, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID: lib1.ID, RelativePath: "legacy_movie.mkv", SourceSizeBytes: 2000, VideoHeight: 1080, DurationSec: 600,
+		StreamMap: protocol.StreamMap{VideoIndex: 0}, Status: protocol.JobStatusPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := repo.ClaimNextPendingJob("qsv", []string{"hevc_qsv"}, 0, 0, nil, protocol.NodeRoutingRules{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CompleteJob(legacyJob.ID, 1000, "legacy_movie.mkv", 100, "hevc_qsv"); err != nil {
+		t.Fatal(err)
+	}
+	oldTS := time.Now().UTC().Add(-48 * time.Hour)
+	if _, err := db.Exec(`UPDATE jobs SET completed_at = ? WHERE id = ?`, oldTS, legacyJob.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Record rich timed runs in job_runs
+	now := time.Now().UTC()
+	runs := []protocol.JobRunRecord{
+		{
+			JobID: 101, LibraryID: lib1.ID, NodeID: "rtx", RelativePath: "4k_film.mkv",
+			EncoderUsed: "hevc_nvenc", SourceCodec: "h264", VideoHeight: 2160, DurationSec: 300,
+			SourceSizeBytes: 4000, OutputSizeBytes: 2000,
+			DownloadSec: 20, EncodeSec: 60, UploadSec: 15, AvgFPS: 120, Outcome: "completed", CompletedAt: now,
+		},
+		{
+			JobID: 102, LibraryID: lib2.ID, NodeID: "qsv", RelativePath: "ep01.mkv",
+			EncoderUsed: "hevc_qsv", SourceCodec: "h264", VideoHeight: 1080, DurationSec: 120,
+			SourceSizeBytes: 1000, OutputSizeBytes: 600,
+			DownloadSec: 5, EncodeSec: 40, UploadSec: 5, AvgFPS: 72, Outcome: "completed", CompletedAt: now,
+		},
+		{
+			JobID: 103, LibraryID: lib2.ID, NodeID: "qsv", RelativePath: "ep02.mkv",
+			EncoderUsed: "hevc_qsv", SourceCodec: "h264", VideoHeight: 1080, DurationSec: 120,
+			SourceSizeBytes: 1000,
+			DownloadSec: 5, EncodeSec: 10, Outcome: "failed", Reason: "ffmpeg exited 1", CompletedAt: now,
+		},
+		{
+			JobID: 104, LibraryID: lib1.ID, NodeID: "rtx", RelativePath: "small.mkv",
+			EncoderUsed: "hevc_nvenc", VideoHeight: 720, DurationSec: 60, SourceSizeBytes: 500,
+			EncodeSec: 12, AvgFPS: 150, Outcome: "skipped", Reason: "Savings below threshold", CompletedAt: now,
+		},
+	}
+	for _, r := range runs {
+		if err := repo.RecordJobRun(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// All-time report includes legacy job + new runs, while timing averages only timed completed runs
+	rep, err := repo.GetPerformanceReport(ReportFilter{Range: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Summary.CompletedCount != 3 || rep.Summary.FailedCount != 1 || rep.Summary.SkippedCount != 1 {
+		t.Fatalf("unexpected counts: %+v", rep.Summary)
+	}
+	// Total saved = (2000-1000) + (4000-2000) + (1000-600) = 3400 bytes
+	if rep.Summary.TotalSavedBytes != 3400 {
+		t.Fatalf("expected 3400 saved bytes, got %d", rep.Summary.TotalSavedBytes)
+	}
+	// Timed media = 300 + 120 = 420s; timed encode = 60 + 40 = 100s -> 4.2x realtime (legacy 600s job must NOT distort!)
+	if rep.Summary.AvgRealtimeSpeed < 4.19 || rep.Summary.AvgRealtimeSpeed > 4.21 {
+		t.Fatalf("expected AvgRealtimeSpeed ~4.20x, got %.3f", rep.Summary.AvgRealtimeSpeed)
+	}
+	// Weighted FPS = (120*60 + 72*40) / 100 = 100.8
+	if rep.Summary.WeightedAvgFPS < 100.7 || rep.Summary.WeightedAvgFPS > 100.9 {
+		t.Fatalf("expected WeightedAvgFPS ~100.8, got %.2f", rep.Summary.WeightedAvgFPS)
+	}
+
+	// 24h range excludes legacy 48h job
+	rep24, err := repo.GetPerformanceReport(ReportFilter{Range: "24h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep24.Summary.CompletedCount != 2 || rep24.Summary.TotalSavedBytes != 2400 {
+		t.Fatalf("expected 24h range to exclude 48h legacy job, got %+v", rep24.Summary)
+	}
+
+	// Node filter isolates rtx
+	repRTX, err := repo.GetPerformanceReport(ReportFilter{Range: "all", NodeID: "rtx"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repRTX.Summary.CompletedCount != 1 || repRTX.Summary.SkippedCount != 1 || len(repRTX.Nodes) != 1 || repRTX.Nodes[0].NodeName != "RTX-4070" {
+		t.Fatalf("unexpected RTX-filtered report: %+v", repRTX)
+	}
+	if len(repRTX.Encoders) != 1 || repRTX.Encoders[0].ResolutionTier != "4K" || repRTX.Encoders[0].RealtimeSpeed != 5.0 {
+		t.Fatalf("expected 4K NVENC at 5.0x realtime, got %+v", repRTX.Encoders)
+	}
+}

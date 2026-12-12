@@ -90,6 +90,29 @@ func migrate(db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs(status, created_at, id);`,
 		`CREATE INDEX IF NOT EXISTS idx_jobs_assigned_node ON jobs(assigned_node_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_jobs_library ON jobs(library_id);`,
+		`CREATE TABLE IF NOT EXISTS job_runs (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			job_id INTEGER NOT NULL DEFAULT 0,
+			library_id INTEGER NOT NULL DEFAULT 0,
+			node_id TEXT NOT NULL DEFAULT '',
+			node_name TEXT NOT NULL DEFAULT '',
+			relative_path TEXT NOT NULL DEFAULT '',
+			encoder_used TEXT NOT NULL DEFAULT '',
+			source_codec TEXT NOT NULL DEFAULT '',
+			video_height INTEGER NOT NULL DEFAULT 0,
+			duration_sec REAL NOT NULL DEFAULT 0,
+			source_size_bytes INTEGER NOT NULL DEFAULT 0,
+			output_size_bytes INTEGER NOT NULL DEFAULT 0,
+			download_sec REAL NOT NULL DEFAULT 0,
+			encode_sec REAL NOT NULL DEFAULT 0,
+			upload_sec REAL NOT NULL DEFAULT 0,
+			avg_fps REAL NOT NULL DEFAULT 0,
+			outcome TEXT NOT NULL DEFAULT 'completed',
+			reason TEXT NOT NULL DEFAULT '',
+			completed_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_job_runs_completed ON job_runs(completed_at DESC, node_id, library_id);`,
+		`CREATE INDEX IF NOT EXISTS idx_job_runs_job_id ON job_runs(job_id);`,
 	}
 
 	for _, stmt := range stmts {

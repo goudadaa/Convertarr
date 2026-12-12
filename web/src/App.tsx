@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   ArrowUpCircle,
+  BarChart3,
   Check,
   Film,
   FolderOpen,
@@ -24,6 +25,7 @@ import { JobsView } from "./components/JobsView";
 import { LibrariesView } from "./components/LibrariesView";
 import { LoginScreen } from "./components/LoginScreen";
 import { NodesView } from "./components/NodesView";
+import { ReportsView } from "./components/ReportsView";
 import type {
   ClusterPauseState,
   ClusterSettings,
@@ -38,7 +40,7 @@ import type {
   UpdateStatus,
 } from "./types";
 
-type Tab = "dashboard" | "nodes" | "libraries" | "jobs";
+type Tab = "dashboard" | "nodes" | "libraries" | "jobs" | "reports";
 
 const EMPTY_STATS: DashboardStats = {
   total_source_bytes_completed: 0,
@@ -333,6 +335,7 @@ export function App() {
     { id: "nodes", label: "Nodes", icon: Server, badge: nodes.length },
     { id: "libraries", label: "Libraries", icon: FolderOpen, badge: libraries.length },
     { id: "jobs", label: "Jobs & History", icon: ListChecks, badge: stats.pending_count + stats.active_count },
+    { id: "reports", label: "Reports", icon: BarChart3 },
   ];
 
   const handleLogout = async () => {
@@ -696,6 +699,7 @@ export function App() {
               onQueueOrderChange={setQueueOrder}
             />
           )}
+          {tab === "reports" && <ReportsView nodes={nodes} libraries={libraries} />}
         </div>
       </main>
 

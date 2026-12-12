@@ -257,6 +257,14 @@ func DownloadSourceWithProgress(
 	return finalPath, nil
 }
 
+// UploadTelemetry carries per-attempt transfer, encode, and FPS timing headers.
+type UploadTelemetry struct {
+	NodeID      string
+	DownloadSec float64
+	EncodeSec   float64
+	AvgFPS      float64
+}
+
 // UploadResult streams the encoded MKV file to POST /api/jobs/{id}/result.
 func UploadResult(
 	ctx context.Context,
@@ -265,7 +273,7 @@ func UploadResult(
 	jobID int64,
 	outputPath, encoderUsed string,
 ) error {
-	return UploadResultWithProgress(ctx, client, baseURL, apiKey, jobID, outputPath, encoderUsed, nil)
+	return UploadResultWithTelemetry(ctx, client, baseURL, apiKey, jobID, outputPath, encoderUsed, UploadTelemetry{}, nil)
 }
 
 // UploadResultWithProgress streams the encoded MKV file with live upload progress callbacks.
@@ -275,6 +283,19 @@ func UploadResultWithProgress(
 	baseURL, apiKey string,
 	jobID int64,
 	outputPath, encoderUsed string,
+	onProgress ProgressFunc,
+) error {
+	return UploadResultWithTelemetry(ctx, client, baseURL, apiKey, jobID, outputPath, encoderUsed, UploadTelemetry{}, onProgress)
+}
+
+// UploadResultWithTelemetry streams the encoded MKV file with progress callbacks and performance telemetry headers.
+func UploadResultWithTelemetry(
+	ctx context.Context,
+	client *http.Client,
+	baseURL, apiKey string,
+	jobID int64,
+	outputPath, encoderUsed string,
+	telemetry UploadTelemetry,
 	onProgress ProgressFunc,
 ) error {
 	f, err := os.Open(outputPath)
@@ -311,6 +332,18 @@ func UploadResultWithProgress(
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Output-Size", strconv.FormatInt(st.Size(), 10))
 	req.Header.Set("X-Encoder-Used", encoderUsed)
+	if telemetry.NodeID != "" {
+		req.Header.Set("X-Node-ID", telemetry.NodeID)
+	}
+	if telemetry.DownloadSec > 0 {
+		req.Header.Set("X-Download-Sec", strconv.FormatFloat(telemetry.DownloadSec, 'f', 2, 64))
+	}
+	if telemetry.EncodeSec > 0 {
+		req.Header.Set("X-Encode-Sec", strconv.FormatFloat(telemetry.EncodeSec, 'f', 2, 64))
+	}
+	if telemetry.AvgFPS > 0 {
+		req.Header.Set("X-Avg-FPS", strconv.FormatFloat(telemetry.AvgFPS, 'f', 2, 64))
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {

@@ -280,3 +280,107 @@ export interface UIWSMessage {
   cluster_pause?: ClusterPauseState;
   queue_sort_order?: QueueSortOrder;
 }
+
+export type ReportRange = "24h" | "7d" | "30d" | "all";
+
+export interface JobRunRecord {
+  id: number;
+  job_id: number;
+  library_id: number;
+  library_name?: string;
+  node_id: string;
+  node_name?: string;
+  relative_path: string;
+  encoder_used: string;
+  source_codec: string;
+  video_height: number;
+  resolution_tier: string;
+  duration_sec: number;
+  source_size_bytes: number;
+  output_size_bytes: number;
+  saved_bytes: number;
+  savings_percent: number;
+  download_sec: number;
+  encode_sec: number;
+  upload_sec: number;
+  avg_fps: number;
+  realtime_speed: number;
+  outcome: "completed" | "skipped" | "failed";
+  reason?: string;
+  completed_at: string;
+}
+
+export interface ReportSummary {
+  completed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  failure_rate_percent: number;
+  total_source_bytes: number;
+  total_output_bytes: number;
+  total_saved_bytes: number;
+  avg_savings_percent: number;
+  total_media_sec: number;
+  total_download_sec: number;
+  total_encode_sec: number;
+  total_upload_sec: number;
+  weighted_avg_fps: number;
+  avg_realtime_speed: number;
+}
+
+export interface NodePerformanceRow {
+  node_id: string;
+  node_name: string;
+  os?: string;
+  arch?: string;
+  status?: NodeStatus;
+  completed_count: number;
+  skipped_count: number;
+  failed_count: number;
+  failure_rate_percent: number;
+  total_source_bytes: number;
+  total_output_bytes: number;
+  total_saved_bytes: number;
+  avg_savings_percent: number;
+  total_media_sec: number;
+  total_download_sec: number;
+  total_encode_sec: number;
+  total_upload_sec: number;
+  avg_download_sec: number;
+  avg_encode_sec: number;
+  avg_upload_sec: number;
+  avg_fps: number;
+  realtime_speed: number;
+  timed_job_count: number;
+}
+
+export interface EncoderResolutionRow {
+  encoder: string;
+  resolution_tier: string;
+  completed_count: number;
+  total_saved_bytes: number;
+  avg_savings_percent: number;
+  avg_fps: number;
+  realtime_speed: number;
+  avg_encode_sec: number;
+  timed_job_count: number;
+}
+
+export interface DailyThroughputPoint {
+  date: string;
+  completed_count: number;
+  failed_count: number;
+  saved_bytes: number;
+  source_bytes: number;
+  output_bytes: number;
+}
+
+export interface PerformanceReport {
+  range: ReportRange;
+  node_id?: string;
+  library_id?: number;
+  summary: ReportSummary;
+  nodes: NodePerformanceRow[];
+  encoders: EncoderResolutionRow[];
+  daily: DailyThroughputPoint[];
+  recent_runs: JobRunRecord[];
+}

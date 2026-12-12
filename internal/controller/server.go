@@ -2,8 +2,10 @@ package controller
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
@@ -117,6 +119,8 @@ func (s *Server) routes() http.Handler {
 	// UI & Cluster APIs
 	mux.HandleFunc("GET /api/settings", s.auth.RequireUIAuth(s.handleGetSettings))
 	mux.HandleFunc("GET /api/stats", s.auth.RequireUIAuth(s.handleGetStats))
+	mux.HandleFunc("GET /api/reports/performance", s.auth.RequireUIAuth(s.handleGetPerformanceReport))
+	mux.HandleFunc("GET /api/reports/export.csv", s.auth.RequireUIAuth(s.handleExportPerformanceCSV))
 	mux.HandleFunc("GET /api/fs/browse", s.auth.RequireUIAuth(s.handleBrowseFS))
 
 	mux.HandleFunc("GET /api/libraries", s.auth.RequireUIAuth(s.handleListLibraries))
@@ -940,12 +944,41 @@ func (s *Server) handleUploadResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	uploadStart := time.Now()
 	expectedSize, _ := strconv.ParseInt(r.Header.Get("X-Output-Size"), 10, 64)
 	encoder := r.Header.Get("X-Encoder-Used")
+	if encoder == "" {
+		encoder = job.EncoderUsed
+	}
+	nodeID := strings.TrimSpace(r.Header.Get("X-Node-ID"))
+	if nodeID == "" {
+		nodeID = job.AssignedNodeID
+	}
+	downloadSec, _ := strconv.ParseFloat(r.Header.Get("X-Download-Sec"), 64)
+	encodeSec, _ := strconv.ParseFloat(r.Header.Get("X-Encode-Sec"), 64)
+	avgFPS, _ := strconv.ParseFloat(r.Header.Get("X-Avg-FPS"), 64)
 
 	res, err := CommitTranscode(job, lib, r.Body, expectedSize)
+	uploadSec := time.Since(uploadStart).Seconds()
 	if err != nil {
 		failed, _ := s.repo.FailJob(job.ID, "commit error: "+err.Error())
+		_ = s.repo.RecordJobRun(protocol.JobRunRecord{
+			JobID:           job.ID,
+			LibraryID:       job.LibraryID,
+			NodeID:          nodeID,
+			RelativePath:    job.RelativePath,
+			EncoderUsed:     encoder,
+			SourceCodec:     job.SourceCodec,
+			VideoHeight:     job.VideoHeight,
+			DurationSec:     job.DurationSec,
+			SourceSizeBytes: job.SourceSizeBytes,
+			DownloadSec:     downloadSec,
+			EncodeSec:       encodeSec,
+			UploadSec:       uploadSec,
+			AvgFPS:          avgFPS,
+			Outcome:         "failed",
+			Reason:          "commit error: " + err.Error(),
+		})
 		s.hub.EmitJobUpdate(failed)
 		s.hub.EmitStatsUpdate()
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -957,6 +990,23 @@ func (s *Server) handleUploadResult(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	_ = s.repo.RecordJobRun(protocol.JobRunRecord{
+		JobID:           completed.ID,
+		LibraryID:       completed.LibraryID,
+		NodeID:          nodeID,
+		RelativePath:    completed.RelativePath,
+		EncoderUsed:     encoder,
+		SourceCodec:     completed.SourceCodec,
+		VideoHeight:     completed.VideoHeight,
+		DurationSec:     completed.DurationSec,
+		SourceSizeBytes: completed.SourceSizeBytes,
+		OutputSizeBytes: completed.OutputSizeBytes,
+		DownloadSec:     downloadSec,
+		EncodeSec:       encodeSec,
+		UploadSec:       uploadSec,
+		AvgFPS:          avgFPS,
+		Outcome:         "completed",
+	})
 	s.hub.EmitJobUpdate(completed)
 	s.hub.EmitStatsUpdate()
 	writeJSON(w, http.StatusOK, completed)
@@ -973,10 +1023,39 @@ func (s *Server) handleNodeSkipJob(w http.ResponseWriter, r *http.Request) {
 	if req.Reason == "" {
 		req.Reason = "Skipped by worker"
 	}
+	prevJob, _ := s.repo.GetJob(id)
 	job, err := s.repo.SkipJob(id, req.Reason)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if prevJob != nil {
+		nodeID := strings.TrimSpace(req.NodeID)
+		if nodeID == "" {
+			nodeID = prevJob.AssignedNodeID
+		}
+		enc := req.EncoderUsed
+		if enc == "" {
+			enc = prevJob.EncoderUsed
+		}
+		if nodeID != "" {
+			_ = s.repo.RecordJobRun(protocol.JobRunRecord{
+				JobID:           prevJob.ID,
+				LibraryID:       prevJob.LibraryID,
+				NodeID:          nodeID,
+				RelativePath:    prevJob.RelativePath,
+				EncoderUsed:     enc,
+				SourceCodec:     prevJob.SourceCodec,
+				VideoHeight:     prevJob.VideoHeight,
+				DurationSec:     prevJob.DurationSec,
+				SourceSizeBytes: prevJob.SourceSizeBytes,
+				DownloadSec:     req.DownloadSec,
+				EncodeSec:       req.EncodeSec,
+				AvgFPS:          req.AvgFPS,
+				Outcome:         "skipped",
+				Reason:          req.Reason,
+			})
+		}
 	}
 	s.hub.EmitJobUpdate(job)
 	s.hub.EmitStatsUpdate()
@@ -994,14 +1073,122 @@ func (s *Server) handleNodeFailJob(w http.ResponseWriter, r *http.Request) {
 	if req.Error == "" {
 		req.Error = "Unknown worker error"
 	}
+	prevJob, _ := s.repo.GetJob(id)
 	job, err := s.repo.FailJob(id, req.Error)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if prevJob != nil {
+		nodeID := strings.TrimSpace(req.NodeID)
+		if nodeID == "" {
+			nodeID = prevJob.AssignedNodeID
+		}
+		enc := req.EncoderUsed
+		if enc == "" {
+			enc = prevJob.EncoderUsed
+		}
+		if nodeID != "" || req.EncodeSec > 0 || req.DownloadSec > 0 {
+			_ = s.repo.RecordJobRun(protocol.JobRunRecord{
+				JobID:           prevJob.ID,
+				LibraryID:       prevJob.LibraryID,
+				NodeID:          nodeID,
+				RelativePath:    prevJob.RelativePath,
+				EncoderUsed:     enc,
+				SourceCodec:     prevJob.SourceCodec,
+				VideoHeight:     prevJob.VideoHeight,
+				DurationSec:     prevJob.DurationSec,
+				SourceSizeBytes: prevJob.SourceSizeBytes,
+				DownloadSec:     req.DownloadSec,
+				EncodeSec:       req.EncodeSec,
+				UploadSec:       req.UploadSec,
+				AvgFPS:          req.AvgFPS,
+				Outcome:         "failed",
+				Reason:          req.Error,
+			})
+		}
+	}
 	s.hub.EmitJobUpdate(job)
 	s.hub.EmitStatsUpdate()
 	writeJSON(w, http.StatusOK, job)
+}
+
+func parseReportFilter(r *http.Request) database.ReportFilter {
+	q := r.URL.Query()
+	libID, _ := strconv.ParseInt(q.Get("library_id"), 10, 64)
+	return database.ReportFilter{
+		Range:     q.Get("range"),
+		NodeID:    strings.TrimSpace(q.Get("node_id")),
+		LibraryID: libID,
+	}
+}
+
+func (s *Server) handleGetPerformanceReport(w http.ResponseWriter, r *http.Request) {
+	report, err := s.repo.GetPerformanceReport(parseReportFilter(r))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleExportPerformanceCSV(w http.ResponseWriter, r *http.Request) {
+	runs, err := s.repo.ListReportRuns(parseReportFilter(r))
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="convertarr-performance-report.csv"`)
+	cw := csv.NewWriter(w)
+	_ = cw.Write([]string{
+		"completed_at",
+		"outcome",
+		"node_name",
+		"node_id",
+		"library_name",
+		"relative_path",
+		"encoder_used",
+		"source_codec",
+		"resolution",
+		"duration_sec",
+		"source_size_bytes",
+		"output_size_bytes",
+		"saved_bytes",
+		"savings_percent",
+		"download_sec",
+		"encode_sec",
+		"upload_sec",
+		"avg_fps",
+		"realtime_speed",
+		"reason",
+	})
+	for _, rec := range runs {
+		_ = cw.Write([]string{
+			rec.CompletedAt.UTC().Format(time.RFC3339),
+			rec.Outcome,
+			rec.NodeName,
+			rec.NodeID,
+			rec.LibraryName,
+			rec.RelativePath,
+			rec.EncoderUsed,
+			rec.SourceCodec,
+			rec.ResolutionTier,
+			fmt.Sprintf("%.2f", rec.DurationSec),
+			strconv.FormatInt(rec.SourceSizeBytes, 10),
+			strconv.FormatInt(rec.OutputSizeBytes, 10),
+			strconv.FormatInt(rec.SavedBytes, 10),
+			fmt.Sprintf("%.2f", rec.SavingsPercent),
+			fmt.Sprintf("%.2f", rec.DownloadSec),
+			fmt.Sprintf("%.2f", rec.EncodeSec),
+			fmt.Sprintf("%.2f", rec.UploadSec),
+			fmt.Sprintf("%.2f", rec.AvgFPS),
+			fmt.Sprintf("%.2f", rec.RealtimeSpeed),
+			rec.Reason,
+		})
+	}
+	cw.Flush()
 }
 
 func (s *Server) handleNodeReleaseJob(w http.ResponseWriter, r *http.Request) {

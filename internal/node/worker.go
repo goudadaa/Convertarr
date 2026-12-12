@@ -53,6 +53,8 @@ type activeJobEntry struct {
 	cancel              context.CancelFunc
 	pid                 int
 	suspended           bool
+	pausedAt            time.Time
+	pausedTotal         time.Duration
 	isPrefetch          bool
 	expectedOutputBytes int64
 }
@@ -64,6 +66,7 @@ type stagedJob struct {
 	inputPath     string
 	scratchJobDir string
 	mapped        bool
+	downloadSec   float64
 	ctx           context.Context
 	cancel        context.CancelFunc
 }
@@ -75,6 +78,9 @@ type uploadTask struct {
 	outputSize    int64
 	encoder       string
 	scratchJobDir string
+	downloadSec   float64
+	encodeSec     float64
+	avgFPS        float64
 	ctx           context.Context
 	cancel        context.CancelFunc
 }
@@ -242,10 +248,12 @@ func (w *Worker) effectivePauseReasonLocked() string {
 }
 
 func (w *Worker) suspendActiveProcsLocked() {
+	now := time.Now()
 	for _, entry := range w.activeJobs {
 		if entry.pid > 0 && !entry.suspended {
 			if err := courtesy.SuspendProcess(entry.pid); err == nil {
 				entry.suspended = true
+				entry.pausedAt = now
 			} else {
 				log.Printf("[courtesy] suspend pid %d error: %v", entry.pid, err)
 			}
@@ -254,9 +262,14 @@ func (w *Worker) suspendActiveProcsLocked() {
 }
 
 func (w *Worker) resumeActiveProcsLocked() {
+	now := time.Now()
 	for _, entry := range w.activeJobs {
 		if entry.pid > 0 && entry.suspended {
 			if err := courtesy.ResumeProcess(entry.pid); err == nil {
+				if !entry.pausedAt.IsZero() {
+					entry.pausedTotal += now.Sub(entry.pausedAt)
+					entry.pausedAt = time.Time{}
+				}
 				entry.suspended = false
 			} else {
 				log.Printf("[courtesy] resume pid %d error: %v", entry.pid, err)
@@ -1126,7 +1139,9 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 	w.mu.RUnlock()
 
 	inputPath, mapped := ResolveMappedPath(claim.SourceFullPath, mappings, claim.Job.SourceSizeBytes)
+	var downloadSec float64
 	if !mapped {
+		dlStart := time.Now()
 		w.sendTransferProgress(jobID, protocol.JobStatusTransferring, TransferProgress{TotalBytes: claim.Job.SourceSizeBytes}, encoder)
 		var err error
 		for attempt := 1; attempt <= 2; attempt++ {
@@ -1141,14 +1156,15 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 			}
 			time.Sleep(time.Second)
 		}
+		downloadSec = time.Since(dlStart).Seconds()
 		if err != nil {
-			w.reportFail(jobID, "download source failed: "+err.Error())
+			w.reportFailWithTelemetry(jobID, "download source failed: "+err.Error(), encoder, downloadSec, 0, 0, 0)
 			return
 		}
 	}
 
 	if err := os.MkdirAll(scratchJobDir, 0o755); err != nil {
-		w.reportFail(jobID, "create scratch dir: "+err.Error())
+		w.reportFailWithTelemetry(jobID, "create scratch dir: "+err.Error(), encoder, downloadSec, 0, 0, 0)
 		return
 	}
 
@@ -1159,6 +1175,7 @@ func (w *Worker) executeJob(parentCtx context.Context, claim *protocol.ClaimResp
 		inputPath:     inputPath,
 		scratchJobDir: scratchJobDir,
 		mapped:        mapped,
+		downloadSec:   downloadSec,
 		ctx:           jobCtx,
 		cancel:        cancel,
 	}
@@ -1236,32 +1253,56 @@ func (w *Worker) runEncodeAndQueueUpload(parentCtx context.Context, sj *stagedJo
 		return
 	}
 
+	w.mu.Lock()
+	if entry, ok := w.activeJobs[jobID]; ok {
+		entry.pausedTotal = 0
+		entry.pausedAt = time.Time{}
+	}
+	w.mu.Unlock()
+
+	encodeStart := time.Now()
 	w.sendJobProgress(jobID, protocol.JobStatusEncoding, 0, 0, 0, encoder)
-	if err := w.runFFmpeg(sj.ctx, jobID, encoder, claim.Job.DurationSec, args); err != nil {
-		if parentCtx.Err() != nil || errors.Is(err, context.Canceled) {
+	avgFPS, runErr := w.runFFmpeg(sj.ctx, jobID, encoder, claim.Job.DurationSec, args)
+
+	w.mu.RLock()
+	var pausedDur time.Duration
+	if entry, ok := w.activeJobs[jobID]; ok {
+		pausedDur = entry.pausedTotal
+		if entry.suspended && !entry.pausedAt.IsZero() {
+			pausedDur += time.Since(entry.pausedAt)
+		}
+	}
+	w.mu.RUnlock()
+	encodeSec := (time.Since(encodeStart) - pausedDur).Seconds()
+	if encodeSec < 0 {
+		encodeSec = 0
+	}
+
+	if runErr != nil {
+		if parentCtx.Err() != nil || errors.Is(runErr, context.Canceled) {
 			return
 		}
-		w.reportFail(jobID, err.Error())
+		w.reportFailWithTelemetry(jobID, runErr.Error(), encoder, sj.downloadSec, encodeSec, 0, avgFPS)
 		return
 	}
 
 	// 3. Post-encode guardrail verification
 	w.sendJobProgress(jobID, protocol.JobStatusVerifying, 100, 0, 0, encoder)
 	if _, err := media.VerifyOutput(sj.ctx, outputPath, claim.Job.DurationSec); err != nil {
-		w.reportFail(jobID, "verification failed: "+err.Error())
+		w.reportFailWithTelemetry(jobID, "verification failed: "+err.Error(), encoder, sj.downloadSec, encodeSec, 0, avgFPS)
 		return
 	}
 
 	outInfo, err := os.Stat(outputPath)
 	if err != nil {
-		w.reportFail(jobID, "stat output.mkv: "+err.Error())
+		w.reportFailWithTelemetry(jobID, "stat output.mkv: "+err.Error(), encoder, sj.downloadSec, encodeSec, 0, avgFPS)
 		return
 	}
 	if claim.Job.StreamMap.VideoCopy {
 		if claim.Job.SourceSizeBytes > 0 && outInfo.Size() > claim.Job.SourceSizeBytes {
 			reason := "Cleaned output larger than source"
 			log.Printf("[node %s] job %d skipped: %s", w.cfg.Name, jobID, reason)
-			w.reportSkip(jobID, reason)
+			w.reportSkipWithTelemetry(jobID, reason, encoder, sj.downloadSec, encodeSec, avgFPS)
 			return
 		}
 	} else if claim.Job.SourceSizeBytes > 0 && claim.MinSavingsPercent > 0 {
@@ -1269,7 +1310,7 @@ func (w *Worker) runEncodeAndQueueUpload(parentCtx context.Context, sj *stagedJo
 		if savings < claim.MinSavingsPercent {
 			reason := fmt.Sprintf("Savings below threshold: %.1f%%", savings)
 			log.Printf("[node %s] job %d skipped: %s", w.cfg.Name, jobID, reason)
-			w.reportSkip(jobID, reason)
+			w.reportSkipWithTelemetry(jobID, reason, encoder, sj.downloadSec, encodeSec, avgFPS)
 			return
 		}
 	}
@@ -1286,6 +1327,9 @@ func (w *Worker) runEncodeAndQueueUpload(parentCtx context.Context, sj *stagedJo
 		outputSize:    outInfo.Size(),
 		encoder:       encoder,
 		scratchJobDir: sj.scratchJobDir,
+		downloadSec:   sj.downloadSec,
+		encodeSec:     encodeSec,
+		avgFPS:        avgFPS,
 		ctx:           sj.ctx,
 		cancel:        sj.cancel,
 	}
@@ -1364,13 +1408,20 @@ func (w *Worker) runNextUpload(ctx context.Context) bool {
 		return true
 	}
 
+	uploadStart := time.Now()
 	w.sendTransferProgress(task.jobID, protocol.JobStatusUploading, TransferProgress{TotalBytes: task.outputSize}, task.encoder)
-	err := UploadResultWithProgress(task.ctx, w.httpClient, w.cfg.ControllerURL, w.cfg.APIKey, task.jobID, task.outputPath, task.encoder, func(p TransferProgress) {
+	err := UploadResultWithTelemetry(task.ctx, w.httpClient, w.cfg.ControllerURL, w.cfg.APIKey, task.jobID, task.outputPath, task.encoder, UploadTelemetry{
+		NodeID:      w.nodeID,
+		DownloadSec: task.downloadSec,
+		EncodeSec:   task.encodeSec,
+		AvgFPS:      task.avgFPS,
+	}, func(p TransferProgress) {
 		w.sendTransferProgress(task.jobID, protocol.JobStatusUploading, p, task.encoder)
 	})
+	uploadSec := time.Since(uploadStart).Seconds()
 	if err != nil {
 		if task.ctx.Err() == nil && ctx.Err() == nil {
-			w.reportFail(task.jobID, "upload result failed: "+err.Error())
+			w.reportFailWithTelemetry(task.jobID, "upload result failed: "+err.Error(), task.encoder, task.downloadSec, task.encodeSec, uploadSec, task.avgFPS)
 		}
 		return true
 	}
@@ -1466,7 +1517,9 @@ func (w *Worker) tryPrefetchNext(ctx context.Context) {
 	}
 
 	inputPath, mapped := ResolveMappedPath(claim.SourceFullPath, mappings, claim.Job.SourceSizeBytes)
+	var downloadSec float64
 	if !mapped {
+		dlStart := time.Now()
 		w.sendTransferProgress(jobID, protocol.JobStatusTransferring, TransferProgress{TotalBytes: claim.Job.SourceSizeBytes}, selectedEnc)
 		var dlErr error
 		for attempt := 1; attempt <= 2; attempt++ {
@@ -1486,6 +1539,7 @@ func (w *Worker) tryPrefetchNext(ctx context.Context) {
 			}
 			time.Sleep(time.Second)
 		}
+		downloadSec = time.Since(dlStart).Seconds()
 		if dlErr != nil {
 			if shouldAbort() {
 				abortPrefetch()
@@ -1499,7 +1553,7 @@ func (w *Worker) tryPrefetchNext(ctx context.Context) {
 			w.mu.Unlock()
 			pfCancel()
 			_ = os.RemoveAll(scratchJobDir)
-			w.reportFail(jobID, "download source failed: "+dlErr.Error())
+			w.reportFailWithTelemetry(jobID, "download source failed: "+dlErr.Error(), selectedEnc, downloadSec, 0, 0, 0)
 			w.emitState()
 			return
 		}
@@ -1517,6 +1571,7 @@ func (w *Worker) tryPrefetchNext(ctx context.Context) {
 		inputPath:     inputPath,
 		scratchJobDir: scratchJobDir,
 		mapped:        mapped,
+		downloadSec:   downloadSec,
 		ctx:           jobCtx,
 		cancel:        jobCancel,
 	}
@@ -1554,21 +1609,21 @@ func (w *Worker) releaseStagedAndPrefetch() {
 	}
 }
 
-func (w *Worker) runFFmpeg(ctx context.Context, jobID int64, encoder string, durationSec float64, args []string) error {
+func (w *Worker) runFFmpeg(ctx context.Context, jobID int64, encoder string, durationSec float64, args []string) (float64, error) {
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
 	setProcessGroup(cmd)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start ffmpeg: %w", err)
+		return 0, fmt.Errorf("start ffmpeg: %w", err)
 	}
 
 	pid := cmd.Process.Pid
@@ -1578,16 +1633,22 @@ func (w *Worker) runFFmpeg(ctx context.Context, jobID int64, encoder string, dur
 		if w.isPausedLocked() {
 			if err := courtesy.SuspendProcess(pid); err == nil {
 				entry.suspended = true
+				entry.pausedAt = time.Now()
 			}
 		}
 	}
 	w.mu.Unlock()
 
 	defer func() {
+		now := time.Now()
 		w.mu.Lock()
 		if entry, ok := w.activeJobs[jobID]; ok {
 			if entry.suspended && entry.pid > 0 {
 				_ = courtesy.ResumeProcess(entry.pid)
+				if !entry.pausedAt.IsZero() {
+					entry.pausedTotal += now.Sub(entry.pausedAt)
+					entry.pausedAt = time.Time{}
+				}
 				entry.suspended = false
 			}
 			entry.pid = 0
@@ -1604,10 +1665,16 @@ func (w *Worker) runFFmpeg(ctx context.Context, jobID int64, encoder string, dur
 	}()
 
 	var state media.ProgressState
+	var fpsSum float64
+	var fpsCount int
 	lastEmit := time.Time{}
 	scanner := bufio.NewScanner(stdout)
 	for scanner.Scan() {
 		if media.ParseProgressLine(scanner.Text(), durationSec, &state) {
+			if state.FPS > 0 {
+				fpsSum += state.FPS
+				fpsCount++
+			}
 			now := time.Now()
 			if now.Sub(lastEmit) >= 500*time.Millisecond {
 				lastEmit = now
@@ -1616,18 +1683,23 @@ func (w *Worker) runFFmpeg(ctx context.Context, jobID int64, encoder string, dur
 		}
 	}
 
+	var avgFPS float64
+	if fpsCount > 0 {
+		avgFPS = fpsSum / float64(fpsCount)
+	}
+
 	<-stderrDone
 	if err := cmd.Wait(); err != nil {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return avgFPS, ctx.Err()
 		}
 		msg := strings.TrimSpace(stderrTail.String())
 		if msg == "" {
 			msg = err.Error()
 		}
-		return fmt.Errorf("ffmpeg failed: %s", msg)
+		return avgFPS, fmt.Errorf("ffmpeg failed: %s", msg)
 	}
-	return nil
+	return avgFPS, nil
 }
 
 func (w *Worker) sendJobProgress(jobID int64, status protocol.JobStatus, pct, fps float64, etaSec int, encoder string) {
@@ -1659,11 +1731,34 @@ func (w *Worker) sendTransferProgress(jobID int64, status protocol.JobStatus, p 
 }
 
 func (w *Worker) reportSkip(jobID int64, reason string) {
-	w.postJobJSON(jobID, "skip", protocol.SkipReport{Reason: reason})
+	w.reportSkipWithTelemetry(jobID, reason, "", 0, 0, 0)
+}
+
+func (w *Worker) reportSkipWithTelemetry(jobID int64, reason, encoder string, downloadSec, encodeSec, avgFPS float64) {
+	w.postJobJSON(jobID, "skip", protocol.SkipReport{
+		Reason:      reason,
+		NodeID:      w.nodeID,
+		EncoderUsed: encoder,
+		DownloadSec: downloadSec,
+		EncodeSec:   encodeSec,
+		AvgFPS:      avgFPS,
+	})
 }
 
 func (w *Worker) reportFail(jobID int64, errMsg string) {
-	w.postJobJSON(jobID, "fail", protocol.FailReport{Error: errMsg})
+	w.reportFailWithTelemetry(jobID, errMsg, "", 0, 0, 0, 0)
+}
+
+func (w *Worker) reportFailWithTelemetry(jobID int64, errMsg, encoder string, downloadSec, encodeSec, uploadSec, avgFPS float64) {
+	w.postJobJSON(jobID, "fail", protocol.FailReport{
+		Error:       errMsg,
+		NodeID:      w.nodeID,
+		EncoderUsed: encoder,
+		DownloadSec: downloadSec,
+		EncodeSec:   encodeSec,
+		UploadSec:   uploadSec,
+		AvgFPS:      avgFPS,
+	})
 }
 
 func (w *Worker) releaseJob(jobID int64) {

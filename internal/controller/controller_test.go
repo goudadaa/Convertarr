@@ -862,3 +862,130 @@ func TestNodePriorityClaimAndWakeClaim(t *testing.T) {
 	}
 }
 
+func TestPerformanceReportAndCSVExportEndpoints(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := database.NewRepository(db)
+	hub := NewHub(repo)
+	sc := scanner.NewScanner(repo, hub)
+	srv := NewServer(repo, hub, sc, "rep-secret", "")
+	defer srv.pauseMgr.Stop()
+
+	srcDir := t.TempDir()
+	lib := &protocol.Library{
+		Name:       "Cinema",
+		SourcePath: srcDir,
+		OutputMode: protocol.OutputModeOverwrite,
+		Enabled:    true,
+	}
+	if err := repo.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.UpsertNodeRegistration("node-fast", "FastGPU", "windows", "amd64", protocol.Capabilities{NVENC: true, MaxConcurrentGPU: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	origPath := filepath.Join(srcDir, "test_clip.mkv")
+	if err := os.WriteFile(origPath, make([]byte, 4096), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	j1, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID: lib.ID, RelativePath: "test_clip.mkv", OutputRelativePath: "test_clip.mkv",
+		SourceSizeBytes: 4096, VideoHeight: 2160, DurationSec: 120,
+		StreamMap: protocol.StreamMap{VideoIndex: 0}, Status: protocol.JobStatusPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	j2, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID: lib.ID, RelativePath: "bad_clip.mkv", OutputRelativePath: "bad_clip.mkv",
+		SourceSizeBytes: 2048, VideoHeight: 1080, DurationSec: 60,
+		StreamMap: protocol.StreamMap{VideoIndex: 0}, Status: protocol.JobStatusPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Claim and upload j1 with telemetry headers
+	if _, _, _, err := repo.ClaimNextPendingJob("node-fast", []string{"hevc_nvenc"}, 0, 0, nil, protocol.NodeRoutingRules{}); err != nil {
+		t.Fatal(err)
+	}
+	outBytes := make([]byte, 1500)
+	upReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/jobs/%d/result", ts.URL, j1.ID), bytes.NewReader(outBytes))
+	upReq.Header.Set("Authorization", "Bearer rep-secret")
+	upReq.Header.Set("X-Output-Size", "1500")
+	upReq.Header.Set("X-Encoder-Used", "hevc_nvenc")
+	upReq.Header.Set("X-Node-ID", "node-fast")
+	upReq.Header.Set("X-Download-Sec", "4.50")
+	upReq.Header.Set("X-Encode-Sec", "20.00")
+	upReq.Header.Set("X-Avg-FPS", "144.00")
+	upResp, err := http.DefaultClient.Do(upReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upResp.Body.Close()
+	if upResp.StatusCode != http.StatusOK {
+		t.Fatalf("upload failed: %d", upResp.StatusCode)
+	}
+
+	// Claim and fail j2 with telemetry
+	if _, _, _, err := repo.ClaimNextPendingJob("node-fast", []string{"hevc_nvenc"}, 0, 0, nil, protocol.NodeRoutingRules{}); err != nil {
+		t.Fatal(err)
+	}
+	failReq, _ := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/jobs/%d/fail", ts.URL, j2.ID),
+		strings.NewReader(`{"error":"bad stream","node_id":"node-fast","encoder_used":"hevc_nvenc","download_sec":2.0,"encode_sec":3.0}`))
+	failReq.Header.Set("Authorization", "Bearer rep-secret")
+	failReq.Header.Set("Content-Type", "application/json")
+	failResp, err := http.DefaultClient.Do(failReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failResp.Body.Close()
+	if failResp.StatusCode != http.StatusOK {
+		t.Fatalf("fail report HTTP %d", failResp.StatusCode)
+	}
+
+	// Fetch JSON performance report
+	repResp, err := http.Get(ts.URL + "/api/reports/performance?range=7d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var report protocol.PerformanceReport
+	_ = json.NewDecoder(repResp.Body).Decode(&report)
+	repResp.Body.Close()
+	if repResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on /api/reports/performance, got %d", repResp.StatusCode)
+	}
+	if report.Summary.CompletedCount != 1 || report.Summary.FailedCount != 1 || report.Summary.TotalSavedBytes != 2596 {
+		t.Fatalf("unexpected report summary: %+v", report.Summary)
+	}
+	if report.Summary.AvgRealtimeSpeed != 6.0 || report.Summary.WeightedAvgFPS != 144.0 {
+		t.Fatalf("expected 6.0x realtime & 144 FPS, got %+v", report.Summary)
+	}
+	if len(report.Nodes) != 1 || report.Nodes[0].NodeName != "FastGPU" {
+		t.Fatalf("unexpected report nodes: %+v", report.Nodes)
+	}
+
+	// Fetch CSV export
+	csvResp, err := http.Get(ts.URL + "/api/reports/export.csv?range=7d")
+	if err != nil {
+		t.Fatal(err)
+	}
+	csvBody, _ := io.ReadAll(csvResp.Body)
+	csvResp.Body.Close()
+	if csvResp.StatusCode != http.StatusOK || !strings.Contains(csvResp.Header.Get("Content-Type"), "text/csv") {
+		t.Fatalf("unexpected CSV response %d ct=%q", csvResp.StatusCode, csvResp.Header.Get("Content-Type"))
+	}
+	csvStr := string(csvBody)
+	if !strings.Contains(csvStr, "completed_at,outcome,node_name") || !strings.Contains(csvStr, "test_clip.mkv") || !strings.Contains(csvStr, "bad_clip.mkv") {
+		t.Fatalf("CSV export missing expected rows:\n%s", csvStr)
+	}
+}
+
