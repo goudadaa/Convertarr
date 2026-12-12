@@ -655,6 +655,9 @@ func (w *Worker) handleIncomingWS(msg protocol.NodeWSMessage) {
 		}
 		w.mu.Unlock()
 
+	case "wake_claim":
+		w.triggerClaim()
+
 	case "self_update":
 		go w.performSelfUpdate(msg.ExpectedSHA256)
 	}
@@ -833,6 +836,32 @@ func (w *Worker) tryPopStagedIntoSlot() *stagedJob {
 	return sj
 }
 
+func (w *Worker) sendSlotStatus() {
+	w.mu.RLock()
+	if !w.connected {
+		w.mu.RUnlock()
+		return
+	}
+	status := protocol.NodeStatusOnline
+	reason := ""
+	if w.isPausedLocked() {
+		status = protocol.NodeStatusPausedCourtesy
+		reason = w.effectivePauseReasonLocked()
+	}
+	activeGPU := w.activeGPU
+	activeCPU := w.activeCPU
+	w.mu.RUnlock()
+
+	w.sendWS(protocol.NodeWSMessage{
+		Type:        "status",
+		NodeID:      w.nodeID,
+		Status:      status,
+		PauseReason: reason,
+		ActiveGPU:   activeGPU,
+		ActiveCPU:   activeCPU,
+	})
+}
+
 func (w *Worker) tryClaimSlots(ctx context.Context) {
 	// 1. Start an already-staged job immediately if its encoder slot is free.
 	for {
@@ -843,6 +872,7 @@ func (w *Worker) tryClaimSlots(ctx context.Context) {
 		if sj == nil {
 			break
 		}
+		w.sendSlotStatus()
 		go w.runEncodeAndQueueUpload(ctx, sj)
 		w.triggerTransfer()
 	}
@@ -856,11 +886,12 @@ func (w *Worker) tryClaimSlots(ctx context.Context) {
 		if !ok {
 			break
 		}
-		claim, err := w.claimJob(ctx, encs)
+		claim, err := w.claimJob(ctx, encs, false)
 		if err != nil || claim == nil {
 			w.releaseSlot(true)
 			break
 		}
+		w.sendSlotStatus()
 		selectedEnc := claim.Encoder
 		if selectedEnc == "" {
 			selectedEnc = encs[0]
@@ -877,11 +908,12 @@ func (w *Worker) tryClaimSlots(ctx context.Context) {
 		if !ok {
 			return
 		}
-		claim, err := w.claimJob(ctx, encs)
+		claim, err := w.claimJob(ctx, encs, false)
 		if err != nil || claim == nil {
 			w.releaseSlot(false)
 			return
 		}
+		w.sendSlotStatus()
 		selectedEnc := claim.Encoder
 		if selectedEnc == "" {
 			selectedEnc = encs[0]
@@ -983,12 +1015,18 @@ func (w *Worker) reserveSlot() (encoder string, isGPU bool, ok bool) {
 
 func (w *Worker) releaseSlot(isGPU bool) {
 	w.mu.Lock()
+	released := false
 	if isGPU && w.activeGPU > 0 {
 		w.activeGPU--
+		released = true
 	} else if !isGPU && w.activeCPU > 0 {
 		w.activeCPU--
+		released = true
 	}
 	w.mu.Unlock()
+	if released {
+		w.sendSlotStatus()
+	}
 }
 
 func (w *Worker) effectiveScratchStorage() *protocol.NodeStorage {
@@ -1014,7 +1052,7 @@ func (w *Worker) effectiveScratchStorage() *protocol.NodeStorage {
 	return st
 }
 
-func (w *Worker) claimJob(ctx context.Context, encoders []string) (*protocol.ClaimResponse, error) {
+func (w *Worker) claimJob(ctx context.Context, encoders []string, isPrefetch bool) (*protocol.ClaimResponse, error) {
 	if len(encoders) == 0 {
 		return nil, nil
 	}
@@ -1022,9 +1060,10 @@ func (w *Worker) claimJob(ctx context.Context, encoders []string) (*protocol.Cla
 	defer cancel()
 
 	body, _ := json.Marshal(protocol.ClaimRequest{
-		Encoder:  encoders[0],
-		Encoders: encoders,
-		Storage:  w.effectiveScratchStorage(),
+		Encoder:    encoders[0],
+		Encoders:   encoders,
+		Storage:    w.effectiveScratchStorage(),
+		IsPrefetch: isPrefetch,
 	})
 	u := fmt.Sprintf("%s/api/nodes/%s/claim", strings.TrimRight(w.cfg.ControllerURL, "/"), url.PathEscape(w.nodeID))
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, u, bytes.NewReader(body))
@@ -1382,7 +1421,7 @@ func (w *Worker) tryPrefetchNext(ctx context.Context) {
 		w.mu.Unlock()
 	}
 
-	claim, err := w.claimJob(pfCtx, encs)
+	claim, err := w.claimJob(pfCtx, encs, true)
 	if err != nil || claim == nil {
 		clearPrefetchFlag()
 		return

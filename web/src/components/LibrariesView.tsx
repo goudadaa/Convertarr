@@ -18,6 +18,7 @@ import type {
   AudioMode,
   Library,
   LibraryPriority,
+  Node,
   OutputMode,
   QualityTier,
   ScanStatusEvent,
@@ -28,6 +29,7 @@ import { Modal } from "./Modal";
 
 interface LibrariesViewProps {
   libraries: Library[];
+  nodes: Node[];
   scanStatus: Record<number, ScanStatusEvent>;
   onRefresh: () => void;
 }
@@ -84,6 +86,7 @@ const EMPTY_FORM: LibraryForm = {
   audio_downmix_stereo: false,
   cleanup_existing_codec: false,
   extra_ffmpeg_args: "",
+  allowed_node_ids: [],
   enabled: true,
 };
 
@@ -118,7 +121,7 @@ function previewCustomMapping(codec: TargetCodec, q: number, s: number) {
   ];
 }
 
-export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesViewProps) {
+export function LibrariesView({ libraries, nodes, scanStatus, onRefresh }: LibrariesViewProps) {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [page, setPage] = useState(0);
@@ -167,6 +170,7 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
       audio_downmix_stereo: !!lib.audio_downmix_stereo,
       cleanup_existing_codec: !!lib.cleanup_existing_codec,
       extra_ffmpeg_args: lib.extra_ffmpeg_args || "",
+      allowed_node_ids: [...(lib.allowed_node_ids || [])],
       enabled: lib.enabled,
     });
     setCustomLang("");
@@ -418,6 +422,16 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
                     {lib.skip_if_already_hevc && (
                       <span className="rounded-md bg-slate-800 px-2.5 py-1 text-slate-300">
                         {lib.target_codec === "av1" ? "Skip AV1" : "Skip HEVC/AV1"}
+                      </span>
+                    )}
+                    {(lib.allowed_node_ids?.length || 0) > 0 && (
+                      <span className="rounded-md bg-indigo-500/15 px-2.5 py-1 font-medium text-indigo-300">
+                        {lib.allowed_node_ids.length === 1
+                          ? `Node: ${
+                              nodes.find((n) => n.id === lib.allowed_node_ids[0])?.name ||
+                              lib.allowed_node_ids[0]
+                            }`
+                          : `${lib.allowed_node_ids.length} Nodes`}
                       </span>
                     )}
                   </div>
@@ -869,6 +883,104 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
                 </div>
               </div>
 
+              <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-300">
+                    Allowed Worker Nodes{" "}
+                    <span className="text-slate-500">
+                      ({form.allowed_node_ids.length === 0
+                        ? "All nodes"
+                        : `${form.allowed_node_ids.length} selected`})
+                    </span>
+                  </span>
+                  {form.allowed_node_ids.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setForm({ ...form, allowed_node_ids: [] })}
+                      className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
+                    >
+                      Use all nodes
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Leave all unchecked to allow any worker node (including future nodes). Select specific nodes to restrict this library.
+                </p>
+                {nodes.length === 0 && form.allowed_node_ids.length === 0 ? (
+                  <p className="text-xs text-slate-500">No worker nodes registered yet.</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {[...nodes]
+                      .sort((a, b) => {
+                        const pa = a.routing_rules?.priority || 50;
+                        const pb = b.routing_rules?.priority || 50;
+                        if (pb !== pa) return pb - pa;
+                        return a.name.localeCompare(b.name);
+                      })
+                      .map((node) => {
+                        const checked = form.allowed_node_ids.includes(node.id);
+                        const prio = node.routing_rules?.priority || 50;
+                        const dotClass =
+                          node.status === "online"
+                            ? "bg-emerald-400"
+                            : node.status === "paused_courtesy"
+                            ? "bg-amber-400"
+                            : "bg-slate-500";
+                        return (
+                          <label
+                            key={node.id}
+                            className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                              checked
+                                ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-100"
+                                : "border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                const next = checked
+                                  ? form.allowed_node_ids.filter((id) => id !== node.id)
+                                  : [...form.allowed_node_ids, node.id];
+                                setForm({ ...form, allowed_node_ids: next });
+                              }}
+                              className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-indigo-500"
+                            />
+                            <span className={`h-2 w-2 rounded-full ${dotClass}`} />
+                            <span>{node.name}</span>
+                            {prio !== 50 && (
+                              <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                                P{prio}
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    {form.allowed_node_ids
+                      .filter((id) => !nodes.some((n) => n.id === id))
+                      .map((staleID) => (
+                        <label
+                          key={staleID}
+                          className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-200"
+                        >
+                          <input
+                            type="checkbox"
+                            checked
+                            onChange={() =>
+                              setForm({
+                                ...form,
+                                allowed_node_ids: form.allowed_node_ids.filter((x) => x !== staleID),
+                              })
+                            }
+                            className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-indigo-500"
+                          />
+                          <span className="font-mono">{staleID} (removed)</span>
+                        </label>
+                      ))}
+                  </div>
+                )}
+              </div>
+
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 <label className="flex items-center gap-2 text-xs text-slate-300">
                   <input
@@ -996,6 +1108,104 @@ export function LibrariesView({ libraries, scanStatus, onRefresh }: LibrariesVie
                   placeholder="-max_muxing_queue_size 1024"
                   className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100"
                 />
+              </div>
+
+              <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-medium text-slate-300">
+                    Allowed Worker Nodes{" "}
+                    <span className="text-slate-500">
+                      ({form.allowed_node_ids.length === 0
+                        ? "All nodes"
+                        : `${form.allowed_node_ids.length} selected`})
+                    </span>
+                  </span>
+                  {form.allowed_node_ids.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setForm({ ...form, allowed_node_ids: [] })}
+                      className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
+                    >
+                      Use all nodes
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Leave all unchecked to allow any worker node (including future nodes). Select specific nodes to restrict this library.
+                </p>
+                {nodes.length === 0 && form.allowed_node_ids.length === 0 ? (
+                  <p className="text-xs text-slate-500">No worker nodes registered yet.</p>
+                ) : (
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    {[...nodes]
+                      .sort((a, b) => {
+                        const pa = a.routing_rules?.priority || 50;
+                        const pb = b.routing_rules?.priority || 50;
+                        if (pb !== pa) return pb - pa;
+                        return a.name.localeCompare(b.name);
+                      })
+                      .map((node) => {
+                        const checked = form.allowed_node_ids.includes(node.id);
+                        const prio = node.routing_rules?.priority || 50;
+                        const dotClass =
+                          node.status === "online"
+                            ? "bg-emerald-400"
+                            : node.status === "paused_courtesy"
+                            ? "bg-amber-400"
+                            : "bg-slate-500";
+                        return (
+                          <label
+                            key={node.id}
+                            className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                              checked
+                                ? "border-indigo-500/50 bg-indigo-500/15 text-indigo-100"
+                                : "border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                const next = checked
+                                  ? form.allowed_node_ids.filter((id) => id !== node.id)
+                                  : [...form.allowed_node_ids, node.id];
+                                setForm({ ...form, allowed_node_ids: next });
+                              }}
+                              className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-indigo-500"
+                            />
+                            <span className={`h-2 w-2 rounded-full ${dotClass}`} />
+                            <span>{node.name}</span>
+                            {prio !== 50 && (
+                              <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                                P{prio}
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    {form.allowed_node_ids
+                      .filter((id) => !nodes.some((n) => n.id === id))
+                      .map((staleID) => (
+                        <label
+                          key={staleID}
+                          className="inline-flex cursor-pointer items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-xs text-amber-200"
+                        >
+                          <input
+                            type="checkbox"
+                            checked
+                            onChange={() =>
+                              setForm({
+                                ...form,
+                                allowed_node_ids: form.allowed_node_ids.filter((x) => x !== staleID),
+                              })
+                            }
+                            className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-indigo-500"
+                          />
+                          <span className="font-mono">{staleID} (removed)</span>
+                        </label>
+                      ))}
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">

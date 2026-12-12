@@ -38,6 +38,7 @@ func migrate(db *sql.DB) error {
 			audio_downmix_stereo INTEGER NOT NULL DEFAULT 0,
 			cleanup_existing_codec INTEGER NOT NULL DEFAULT 0,
 			extra_ffmpeg_args TEXT NOT NULL DEFAULT '',
+			allowed_node_ids TEXT NOT NULL DEFAULT '[]',
 			enabled INTEGER NOT NULL DEFAULT 1,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -113,6 +114,7 @@ func migrate(db *sql.DB) error {
 		{"libraries", "audio_codec", `audio_codec TEXT NOT NULL DEFAULT 'eac3'`},
 		{"libraries", "audio_downmix_stereo", `audio_downmix_stereo INTEGER NOT NULL DEFAULT 0`},
 		{"libraries", "cleanup_existing_codec", `cleanup_existing_codec INTEGER NOT NULL DEFAULT 0`},
+		{"libraries", "allowed_node_ids", `allowed_node_ids TEXT NOT NULL DEFAULT '[]'`},
 		{"nodes", "routing_rules_json", `routing_rules_json TEXT NOT NULL DEFAULT '{}'`},
 		{"jobs", "video_height", `video_height INTEGER NOT NULL DEFAULT 0`},
 	}

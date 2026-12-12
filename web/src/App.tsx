@@ -682,6 +682,7 @@ export function App() {
           {tab === "libraries" && (
             <LibrariesView
               libraries={libraries}
+              nodes={nodes}
               scanStatus={scanStatus}
               onRefresh={loadInitialData}
             />

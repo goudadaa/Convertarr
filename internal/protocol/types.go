@@ -109,6 +109,8 @@ type NodeRoutingRules struct {
 	MaxResolutionHeight int      `json:"max_resolution_height"` // 0 = unlimited, 1080, 2160
 	DisabledEncoders    []string `json:"disabled_encoders"`
 	DisablePrefetch     bool     `json:"disable_prefetch,omitempty"`
+	Priority            int      `json:"priority,omitempty"`        // 1-100, default 50 (higher = preferred)
+	MinQueueDepth       int      `json:"min_queue_depth,omitempty"` // 0 = any pending job, >0 = overflow threshold
 }
 
 // CourtesyRules governs automatic encoding pauses on desktop nodes.
@@ -190,6 +192,7 @@ type Library struct {
 	AudioDownmixStereo   bool            `json:"audio_downmix_stereo"`
 	CleanupExistingCodec bool            `json:"cleanup_existing_codec"`
 	ExtraFFmpegArgs      string          `json:"extra_ffmpeg_args"`
+	AllowedNodeIDs       []string        `json:"allowed_node_ids"`
 	Enabled              bool            `json:"enabled"`
 	CreatedAt            time.Time       `json:"created_at"`
 	UpdatedAt            time.Time       `json:"updated_at"`
@@ -265,9 +268,10 @@ type Node struct {
 
 // ClaimRequest is sent by a worker node requesting the next pending job.
 type ClaimRequest struct {
-	Encoder  string       `json:"encoder"`
-	Encoders []string     `json:"encoders,omitempty"`
-	Storage  *NodeStorage `json:"storage,omitempty"`
+	Encoder    string       `json:"encoder"`
+	Encoders   []string     `json:"encoders,omitempty"`
+	Storage    *NodeStorage `json:"storage,omitempty"`
+	IsPrefetch bool         `json:"is_prefetch,omitempty"`
 }
 
 // ClaimResponse returns the claimed job and the library encoding settings needed to process it.

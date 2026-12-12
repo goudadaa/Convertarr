@@ -37,11 +37,14 @@ interface NodesViewProps {
 const PROCESS_PRESETS = ["valorant", "steam", "cyberpunk", "diablo", "obs64", "blender"];
 
 function normalizeRouting(r?: NodeRoutingRules): NodeRoutingRules {
+  const prio = r?.priority && r.priority > 0 ? Math.min(100, r.priority) : 50;
   return {
     allowed_library_ids: [...(r?.allowed_library_ids || [])],
     max_resolution_height: r?.max_resolution_height || 0,
     disabled_encoders: [...(r?.disabled_encoders || [])],
     disable_prefetch: Boolean(r?.disable_prefetch),
+    priority: prio,
+    min_queue_depth: Math.max(0, r?.min_queue_depth || 0),
   };
 }
 
@@ -106,17 +109,24 @@ export function NodesView({
         </div>
       ) : (
         <div className="space-y-3">
-          {nodes.map((node) => (
-            <NodeCard
-              key={node.id}
-              node={node}
-              libraries={libraries}
-              clusterPause={clusterPause}
-              expanded={expandedId === node.id}
-              onToggle={() => setExpandedId(expandedId === node.id ? null : node.id)}
-              onSaved={onRefresh}
-            />
-          ))}
+          {[...nodes]
+            .sort((a, b) => {
+              const pa = a.routing_rules?.priority || 50;
+              const pb = b.routing_rules?.priority || 50;
+              if (pb !== pa) return pb - pa;
+              return a.name.localeCompare(b.name);
+            })
+            .map((node) => (
+              <NodeCard
+                key={node.id}
+                node={node}
+                libraries={libraries}
+                clusterPause={clusterPause}
+                expanded={expandedId === node.id}
+                onToggle={() => setExpandedId(expandedId === node.id ? null : node.id)}
+                onSaved={onRefresh}
+              />
+            ))}
         </div>
       )}
     </div>
@@ -294,6 +304,22 @@ function NodeCard({
               {node.routing_rules?.disable_prefetch && (
                 <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-400">
                   Prefetch Off
+                </span>
+              )}
+              {(node.routing_rules?.priority || 50) !== 50 && (
+                <span
+                  className={`rounded px-2 py-0.5 text-[10px] font-semibold tabular-nums ${
+                    (node.routing_rules?.priority || 50) > 50
+                      ? "bg-amber-500/20 text-amber-300"
+                      : "bg-slate-800 text-slate-400"
+                  }`}
+                >
+                  Priority {node.routing_rules?.priority || 50}
+                </span>
+              )}
+              {(node.routing_rules?.min_queue_depth || 0) > 0 && (
+                <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] font-medium text-slate-300 tabular-nums">
+                  Queue ≥ {node.routing_rules?.min_queue_depth}
                 </span>
               )}
             </div>
@@ -636,6 +662,71 @@ function NodeCard({
             <h4 className="text-xs font-semibold tracking-wider text-slate-300 uppercase">
               Routing &amp; Library Affinity
             </h4>
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">
+                  Node Priority (1–100, Higher = Preferred)
+                </label>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={routing.priority ?? 50}
+                    onChange={(e) => {
+                      const v = Math.max(1, Math.min(100, Number(e.target.value) || 50));
+                      setRouting({ ...routing, priority: v });
+                    }}
+                    className="w-24 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 tabular-nums"
+                  />
+                  <div className="flex flex-wrap gap-1.5 text-[11px]">
+                    {[
+                      { label: "100 · Primary", val: 100 },
+                      { label: "50 · Normal", val: 50 },
+                      { label: "10 · Overflow", val: 10 },
+                    ].map((preset) => (
+                      <button
+                        key={preset.val}
+                        type="button"
+                        onClick={() => setRouting({ ...routing, priority: preset.val })}
+                        className={`rounded-md border px-2 py-1 transition ${
+                          (routing.priority ?? 50) === preset.val
+                            ? "border-indigo-500/60 bg-indigo-500/20 text-indigo-200"
+                            : "border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Lower-priority nodes automatically yield queued files whenever a higher-priority node has a free slot.
+                </p>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs text-slate-400">
+                  Min Queue Depth (0 = Help Immediately)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  value={routing.min_queue_depth ?? 0}
+                  onChange={(e) =>
+                    setRouting({
+                      ...routing,
+                      min_queue_depth: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 tabular-nums"
+                />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Only claim work when at least this many compatible pending jobs are queued.
+                </p>
+              </div>
+            </div>
+
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               <div>
                 <label className="mb-1 block text-xs text-slate-400">Max Video Resolution</label>

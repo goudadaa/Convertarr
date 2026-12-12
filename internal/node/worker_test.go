@@ -281,3 +281,66 @@ func TestPipelineUploadFirstAndPrefetchRelease(t *testing.T) {
 		t.Fatalf("expected no claim when DisablePrefetch=true, got events %v", events)
 	}
 }
+
+func TestWakeClaimAndPrefetchRequestFlag(t *testing.T) {
+	var mu sync.Mutex
+	var gotIsPrefetch []bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/nodes/node-flag/claim" {
+			var req protocol.ClaimRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			gotIsPrefetch = append(gotIsPrefetch, req.IsPrefetch)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	w, err := NewWorker(Config{
+		ControllerURL: srv.URL,
+		APIKey:        "test-key",
+		ScratchDir:    t.TempDir(),
+		Name:          "flag-node",
+		PreProbedCaps: &protocol.Capabilities{CPU: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.nodeID = "node-flag"
+
+	// 1. Direct claimJob sends is_prefetch=false
+	if _, err := w.claimJob(context.Background(), []string{"libx265"}, false); err != nil {
+		t.Fatalf("claimJob failed: %v", err)
+	}
+
+	// 2. tryPrefetchNext sends is_prefetch=true
+	w.mu.Lock()
+	w.connected = true
+	w.caps = protocol.Capabilities{CPU: true, MaxConcurrentCPU: 1}
+	w.activeCPU = 1
+	w.mu.Unlock()
+	w.tryPrefetchNext(context.Background())
+
+	mu.Lock()
+	flags := append([]bool(nil), gotIsPrefetch...)
+	mu.Unlock()
+	if len(flags) != 2 || flags[0] || !flags[1] {
+		t.Fatalf("expected [false, true] is_prefetch flags, got %v", flags)
+	}
+
+	// 3. wake_claim WS message triggers claimCh immediately
+	select {
+	case <-w.claimCh:
+	default:
+	}
+	w.handleIncomingWS(protocol.NodeWSMessage{Type: "wake_claim"})
+	select {
+	case <-w.claimCh:
+	default:
+		t.Fatal("expected wake_claim WS message to signal claimCh")
+	}
+}

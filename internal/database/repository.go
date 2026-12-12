@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
 	"time"
 
@@ -100,6 +101,10 @@ func (r *Repository) CreateLibrary(lib *protocol.Library) error {
 	if err != nil {
 		return err
 	}
+	allowedNodesJSON, err := json.Marshal(lib.AllowedNodeIDs)
+	if err != nil {
+		return err
+	}
 
 	res, err := r.db.Exec(`
 		INSERT INTO libraries (
@@ -109,15 +114,15 @@ func (r *Repository) CreateLibrary(lib *protocol.Library) error {
 			quality_tier, custom_quality, custom_speed,
 			keep_languages, keep_default_audio, keep_forced_subs,
 			audio_mode, audio_codec, audio_downmix_stereo, cleanup_existing_codec,
-			extra_ffmpeg_args, enabled, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			extra_ffmpeg_args, allowed_node_ids, enabled, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
 		string(lib.TargetCodec), string(lib.Priority), lib.MaxOutputHeight, boolToInt(lib.CropBlackBars),
 		boolToInt(lib.SkipIfAlreadyHEVC), lib.MinBitrateKbps, lib.MinFileSizeMB, lib.MinSavingsPercent,
 		string(lib.QualityTier), lib.CustomQuality, lib.CustomSpeed,
 		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs),
 		string(lib.AudioMode), string(lib.AudioCodec), boolToInt(lib.AudioDownmixStereo), boolToInt(lib.CleanupExistingCodec),
-		lib.ExtraFFmpegArgs, boolToInt(lib.Enabled), now, now,
+		lib.ExtraFFmpegArgs, string(allowedNodesJSON), boolToInt(lib.Enabled), now, now,
 	)
 	if err != nil {
 		return err
@@ -139,6 +144,10 @@ func (r *Repository) UpdateLibrary(lib *protocol.Library) error {
 	if err != nil {
 		return err
 	}
+	allowedNodesJSON, err := json.Marshal(lib.AllowedNodeIDs)
+	if err != nil {
+		return err
+	}
 
 	res, err := r.db.Exec(`
 		UPDATE libraries SET
@@ -148,7 +157,7 @@ func (r *Repository) UpdateLibrary(lib *protocol.Library) error {
 			quality_tier = ?, custom_quality = ?, custom_speed = ?,
 			keep_languages = ?, keep_default_audio = ?, keep_forced_subs = ?,
 			audio_mode = ?, audio_codec = ?, audio_downmix_stereo = ?, cleanup_existing_codec = ?,
-			extra_ffmpeg_args = ?, enabled = ?, updated_at = ?
+			extra_ffmpeg_args = ?, allowed_node_ids = ?, enabled = ?, updated_at = ?
 		WHERE id = ?`,
 		lib.Name, lib.SourcePath, string(lib.OutputMode), lib.DestinationPath, lib.ArchivePath,
 		string(lib.TargetCodec), string(lib.Priority), lib.MaxOutputHeight, boolToInt(lib.CropBlackBars),
@@ -156,7 +165,7 @@ func (r *Repository) UpdateLibrary(lib *protocol.Library) error {
 		string(lib.QualityTier), lib.CustomQuality, lib.CustomSpeed,
 		string(langsJSON), boolToInt(lib.KeepDefaultAudio), boolToInt(lib.KeepForcedSubs),
 		string(lib.AudioMode), string(lib.AudioCodec), boolToInt(lib.AudioDownmixStereo), boolToInt(lib.CleanupExistingCodec),
-		lib.ExtraFFmpegArgs, boolToInt(lib.Enabled), now, lib.ID,
+		lib.ExtraFFmpegArgs, string(allowedNodesJSON), boolToInt(lib.Enabled), now, lib.ID,
 	)
 	if err != nil {
 		return err
@@ -189,7 +198,7 @@ func (r *Repository) GetLibrary(id int64) (*protocol.Library, error) {
 			quality_tier, custom_quality, custom_speed,
 			keep_languages, keep_default_audio, keep_forced_subs,
 			audio_mode, audio_codec, audio_downmix_stereo, cleanup_existing_codec,
-			extra_ffmpeg_args, enabled, created_at, updated_at
+			extra_ffmpeg_args, allowed_node_ids, enabled, created_at, updated_at
 		FROM libraries WHERE id = ?`, id)
 	lib, err := scanLibrary(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -206,7 +215,7 @@ func (r *Repository) ListLibraries() ([]protocol.Library, error) {
 			quality_tier, custom_quality, custom_speed,
 			keep_languages, keep_default_audio, keep_forced_subs,
 			audio_mode, audio_codec, audio_downmix_stereo, cleanup_existing_codec,
-			extra_ffmpeg_args, enabled, created_at, updated_at
+			extra_ffmpeg_args, allowed_node_ids, enabled, created_at, updated_at
 		FROM libraries ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
@@ -275,6 +284,31 @@ func normalizeLibraryDefaults(lib *protocol.Library) {
 	if lib.KeepLanguages == nil {
 		lib.KeepLanguages = []string{"eng", "und"}
 	}
+	if lib.AllowedNodeIDs == nil {
+		lib.AllowedNodeIDs = []string{}
+	} else {
+		seen := make(map[string]bool, len(lib.AllowedNodeIDs))
+		cleaned := make([]string, 0, len(lib.AllowedNodeIDs))
+		for _, nid := range lib.AllowedNodeIDs {
+			n := strings.TrimSpace(nid)
+			if n != "" && !seen[n] {
+				seen[n] = true
+				cleaned = append(cleaned, n)
+			}
+		}
+		lib.AllowedNodeIDs = cleaned
+	}
+}
+
+// NormalizeNodePriority clamps node scheduling priority into [1, 100] with 50 as default.
+func NormalizeNodePriority(p int) int {
+	if p <= 0 {
+		return 50
+	}
+	if p > 100 {
+		return 100
+	}
+	return p
 }
 
 // --- Nodes ---
@@ -311,6 +345,7 @@ func (r *Repository) UpsertNodeRegistration(id, name, osName, arch string, detec
 		routing := protocol.NodeRoutingRules{
 			AllowedLibraryIDs: []int64{},
 			DisabledEncoders:  []string{},
+			Priority:          50,
 		}
 
 		capsJSON, _ := json.Marshal(caps)
@@ -381,6 +416,10 @@ func (r *Repository) UpdateNodeConfig(id string, caps protocol.Capabilities, rul
 	}
 	if routing.MaxResolutionHeight < 0 {
 		routing.MaxResolutionHeight = 0
+	}
+	routing.Priority = NormalizeNodePriority(routing.Priority)
+	if routing.MinQueueDepth < 0 {
+		routing.MinQueueDepth = 0
 	}
 
 	capsJSON, _ := json.Marshal(mergedCaps)
@@ -743,6 +782,90 @@ func matchEncoderForTargetCodec(target protocol.TargetCodec, offered []string, d
 	return ""
 }
 
+// PeerCandidate describes another connected idle node considered during claim prioritization.
+type PeerCandidate struct {
+	NodeID       string
+	Priority     int
+	MinQueue     int
+	FreeGPUSlots int
+	FreeCPUSlots int
+	GPUEncoders  []string
+	CPUEncoders  []string
+	FreeBytes    int64
+	TotalBytes   int64
+	PathMappings []protocol.PathMapping
+	Routing      protocol.NodeRoutingRules
+}
+
+// ClaimOptions holds requester and cluster peer metadata for smart priority-aware job claiming.
+type ClaimOptions struct {
+	NodeID          string
+	OfferedEncoders []string
+	FreeBytes       int64
+	TotalBytes      int64
+	PathMappings    []protocol.PathMapping
+	Routing         protocol.NodeRoutingRules
+	IsPrefetch      bool
+	Peers           []PeerCandidate
+}
+
+type pendingCandidate struct {
+	jobID        int64
+	libID        int64
+	srcSize      int64
+	srcPath      string
+	targetCodec  protocol.TargetCodec
+	videoHeight  int
+	sm           protocol.StreamMap
+	allowedNodes map[string]bool
+}
+
+func matchCandidateForNode(
+	c pendingCandidate,
+	nodeID string,
+	offeredEncoders []string,
+	freeBytes, totalBytes int64,
+	mappings []protocol.PathMapping,
+	routing protocol.NodeRoutingRules,
+) string {
+	if len(c.allowedNodes) > 0 && !c.allowedNodes[nodeID] {
+		return ""
+	}
+	if len(routing.AllowedLibraryIDs) > 0 {
+		ok := false
+		for _, id := range routing.AllowedLibraryIDs {
+			if id == c.libID {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return ""
+		}
+	}
+	if routing.MaxResolutionHeight > 0 && c.videoHeight > routing.MaxResolutionHeight+16 {
+		return ""
+	}
+	var matched string
+	if c.sm.VideoCopy {
+		if len(offeredEncoders) > 0 {
+			matched = "copy"
+		}
+	} else {
+		matched = matchEncoderForTargetCodec(c.targetCodec, offeredEncoders, routing.DisabledEncoders)
+	}
+	if matched == "" {
+		return ""
+	}
+	if totalBytes > 0 {
+		req := RequiredScratchBytes(c.srcSize, c.srcPath, mappings)
+		if freeBytes < req {
+			return ""
+		}
+	}
+	return matched
+}
+
 // ClaimNextPendingJob atomically claims the next eligible pending job in an enabled library
 // respecting library priority, global queue sort order, node routing rules, target codec support,
 // and scratch free-space limits.
@@ -753,16 +876,22 @@ func (r *Repository) ClaimNextPendingJob(
 	mappings []protocol.PathMapping,
 	routing protocol.NodeRoutingRules,
 ) (*protocol.Job, *protocol.Library, string, error) {
-	if len(offeredEncoders) == 0 {
-		return nil, nil, "", ErrNoPendingJob
-	}
+	job, lib, enc, _, err := r.ClaimNextPendingJobWithOptions(ClaimOptions{
+		NodeID:          nodeID,
+		OfferedEncoders: offeredEncoders,
+		FreeBytes:       freeBytes,
+		TotalBytes:      totalBytes,
+		PathMappings:    mappings,
+		Routing:         routing,
+	})
+	return job, lib, enc, err
+}
 
-	var allowedLibs map[int64]bool
-	if len(routing.AllowedLibraryIDs) > 0 {
-		allowedLibs = make(map[int64]bool, len(routing.AllowedLibraryIDs))
-		for _, id := range routing.AllowedLibraryIDs {
-			allowedLibs[id] = true
-		}
+// ClaimNextPendingJobWithOptions atomically claims the next eligible pending job while yielding
+// jobs to higher-priority idle peers (or any idle eligible peer when IsPrefetch is true).
+func (r *Repository) ClaimNextPendingJobWithOptions(opts ClaimOptions) (*protocol.Job, *protocol.Library, string, []string, error) {
+	if len(opts.OfferedEncoders) == 0 {
+		return nil, nil, "", nil, ErrNoPendingJob
 	}
 
 	var orderClause string
@@ -779,65 +908,175 @@ func (r *Repository) ClaimNextPendingJob(
 
 	tx, err := r.db.Begin()
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", nil, err
 	}
 	defer tx.Rollback()
 
 	rows, err := tx.Query(`
-		SELECT j.id, j.library_id, j.source_size_bytes, l.source_path, l.target_codec, j.video_height, j.stream_map_json
+		SELECT j.id, j.library_id, j.source_size_bytes, l.source_path, l.target_codec, COALESCE(l.allowed_node_ids, '[]'), j.video_height, j.stream_map_json
 		FROM jobs j
 		JOIN libraries l ON l.id = j.library_id
 		WHERE j.status = 'pending' AND l.enabled = 1
 		ORDER BY CASE COALESCE(l.priority,'normal') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END ASC, ` + orderClause)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", nil, err
 	}
 
-	var jobID int64
-	var selectedEncoder string
+	var candidates []pendingCandidate
 	for rows.Next() {
 		var cid, libID, srcSize int64
-		var srcPath, targetCodec, smJSON string
+		var srcPath, targetCodec, allowedNodesJSON, smJSON string
 		var videoHeight int
-		if err := rows.Scan(&cid, &libID, &srcSize, &srcPath, &targetCodec, &videoHeight, &smJSON); err != nil {
+		if err := rows.Scan(&cid, &libID, &srcSize, &srcPath, &targetCodec, &allowedNodesJSON, &videoHeight, &smJSON); err != nil {
 			rows.Close()
-			return nil, nil, "", err
+			return nil, nil, "", nil, err
 		}
-		if len(allowedLibs) > 0 && !allowedLibs[libID] {
-			continue
-		}
-		if routing.MaxResolutionHeight > 0 && videoHeight > routing.MaxResolutionHeight+16 {
-			continue
+		var allowedList []string
+		_ = json.Unmarshal([]byte(allowedNodesJSON), &allowedList)
+		var allowedSet map[string]bool
+		if len(allowedList) > 0 {
+			allowedSet = make(map[string]bool, len(allowedList))
+			for _, nid := range allowedList {
+				nid = strings.TrimSpace(nid)
+				if nid != "" {
+					allowedSet[nid] = true
+				}
+			}
 		}
 		var sm protocol.StreamMap
 		_ = json.Unmarshal([]byte(smJSON), &sm)
-		var matched string
-		if sm.VideoCopy {
-			matched = "copy"
-		} else {
-			matched = matchEncoderForTargetCodec(protocol.TargetCodec(targetCodec), offeredEncoders, routing.DisabledEncoders)
-		}
-		if matched == "" {
-			continue
-		}
-		if totalBytes > 0 {
-			req := RequiredScratchBytes(srcSize, srcPath, mappings)
-			if freeBytes < req {
-				continue
-			}
-		}
-		jobID = cid
-		selectedEncoder = matched
-		break
+		candidates = append(candidates, pendingCandidate{
+			jobID:        cid,
+			libID:        libID,
+			srcSize:      srcSize,
+			srcPath:      srcPath,
+			targetCodec:  protocol.TargetCodec(targetCodec),
+			videoHeight:  videoHeight,
+			sm:           sm,
+			allowedNodes: allowedSet,
+		})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return nil, nil, "", err
+		return nil, nil, "", nil, err
 	}
 	rows.Close()
 
+	if len(candidates) == 0 {
+		return nil, nil, "", nil, ErrNoPendingJob
+	}
+
+	// Enforce requester's minimum queue depth threshold across its own eligible jobs.
+	if opts.Routing.MinQueueDepth > 0 {
+		eligibleCount := 0
+		for _, c := range candidates {
+			if matchCandidateForNode(c, opts.NodeID, opts.OfferedEncoders, opts.FreeBytes, opts.TotalBytes, opts.PathMappings, opts.Routing) != "" {
+				eligibleCount++
+			}
+		}
+		if eligibleCount < opts.Routing.MinQueueDepth {
+			return nil, nil, "", nil, ErrNoPendingJob
+		}
+	}
+
+	// Build active peer slot trackers sorted by priority descending.
+	type activePeer struct {
+		peer   PeerCandidate
+		prio   int
+		remGPU int
+		remCPU int
+	}
+	reqPrio := NormalizeNodePriority(opts.Routing.Priority)
+	var activePeers []activePeer
+	for _, p := range opts.Peers {
+		if p.NodeID == "" || p.NodeID == opts.NodeID {
+			continue
+		}
+		if p.FreeGPUSlots <= 0 && p.FreeCPUSlots <= 0 {
+			continue
+		}
+		pPrio := NormalizeNodePriority(p.Priority)
+		if !opts.IsPrefetch && pPrio <= reqPrio {
+			continue
+		}
+		if p.MinQueue > 0 {
+			var peerEncs []string
+			if p.FreeGPUSlots > 0 {
+				peerEncs = append(peerEncs, p.GPUEncoders...)
+			}
+			if p.FreeCPUSlots > 0 {
+				peerEncs = append(peerEncs, p.CPUEncoders...)
+			}
+			cnt := 0
+			for _, c := range candidates {
+				if matchCandidateForNode(c, p.NodeID, peerEncs, p.FreeBytes, p.TotalBytes, p.PathMappings, p.Routing) != "" {
+					cnt++
+				}
+			}
+			if cnt < p.MinQueue {
+				continue
+			}
+		}
+		activePeers = append(activePeers, activePeer{
+			peer:   p,
+			prio:   pPrio,
+			remGPU: p.FreeGPUSlots,
+			remCPU: p.FreeCPUSlots,
+		})
+	}
+	sort.Slice(activePeers, func(i, j int) bool {
+		if activePeers[i].prio != activePeers[j].prio {
+			return activePeers[i].prio > activePeers[j].prio
+		}
+		return activePeers[i].peer.NodeID < activePeers[j].peer.NodeID
+	})
+
+	wakeSet := make(map[string]bool)
+	var wakeNodeIDs []string
+	var jobID int64
+	var selectedEncoder string
+
+	for _, c := range candidates {
+		matched := matchCandidateForNode(c, opts.NodeID, opts.OfferedEncoders, opts.FreeBytes, opts.TotalBytes, opts.PathMappings, opts.Routing)
+		if matched == "" {
+			continue
+		}
+		yielded := false
+		for idx := range activePeers {
+			ap := &activePeers[idx]
+			if ap.remGPU > 0 && len(ap.peer.GPUEncoders) > 0 {
+				if matchCandidateForNode(c, ap.peer.NodeID, ap.peer.GPUEncoders, ap.peer.FreeBytes, ap.peer.TotalBytes, ap.peer.PathMappings, ap.peer.Routing) != "" {
+					ap.remGPU--
+					if !wakeSet[ap.peer.NodeID] {
+						wakeSet[ap.peer.NodeID] = true
+						wakeNodeIDs = append(wakeNodeIDs, ap.peer.NodeID)
+					}
+					yielded = true
+					break
+				}
+			}
+			if ap.remCPU > 0 && len(ap.peer.CPUEncoders) > 0 {
+				if matchCandidateForNode(c, ap.peer.NodeID, ap.peer.CPUEncoders, ap.peer.FreeBytes, ap.peer.TotalBytes, ap.peer.PathMappings, ap.peer.Routing) != "" {
+					ap.remCPU--
+					if !wakeSet[ap.peer.NodeID] {
+						wakeSet[ap.peer.NodeID] = true
+						wakeNodeIDs = append(wakeNodeIDs, ap.peer.NodeID)
+					}
+					yielded = true
+					break
+				}
+			}
+		}
+		if yielded {
+			continue
+		}
+		jobID = c.jobID
+		selectedEncoder = matched
+		break
+	}
+
 	if jobID == 0 || selectedEncoder == "" {
-		return nil, nil, "", ErrNoPendingJob
+		return nil, nil, "", wakeNodeIDs, ErrNoPendingJob
 	}
 
 	now := time.Now().UTC()
@@ -846,29 +1085,29 @@ func (r *Repository) ClaimNextPendingJob(
 		SET status = 'assigned', assigned_node_id = ?, encoder_used = ?,
 			progress_percent = 0, fps = 0, eta_sec = 0, error_message = '', updated_at = ?
 		WHERE id = ? AND status = 'pending'`,
-		nodeID, selectedEncoder, now, jobID,
+		opts.NodeID, selectedEncoder, now, jobID,
 	)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", wakeNodeIDs, err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return nil, nil, "", ErrNoPendingJob
+		return nil, nil, "", wakeNodeIDs, ErrNoPendingJob
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", wakeNodeIDs, err
 	}
 
 	job, err := r.GetJob(jobID)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", wakeNodeIDs, err
 	}
 	lib, err := r.GetLibrary(job.LibraryID)
 	if err != nil {
-		return nil, nil, "", err
+		return nil, nil, "", wakeNodeIDs, err
 	}
-	return job, lib, selectedEncoder, nil
+	return job, lib, selectedEncoder, wakeNodeIDs, nil
 }
 
 func (r *Repository) UpdateJobProgress(jobID int64, nodeID string, status protocol.JobStatus, pct, fps float64, etaSec int, encoder string) (*protocol.Job, error) {
@@ -1204,7 +1443,7 @@ type scanner interface {
 
 func scanLibrary(s scanner) (*protocol.Library, error) {
 	var lib protocol.Library
-	var mode, targetCodec, priority, tier, langsJSON, audioMode, audioCodec string
+	var mode, targetCodec, priority, tier, langsJSON, audioMode, audioCodec, allowedNodesJSON string
 	var cropBlackBars, skipHEVC, keepDef, keepForced, audioDownmix, cleanupExisting, enabled int
 	err := s.Scan(
 		&lib.ID, &lib.Name, &lib.SourcePath, &mode, &lib.DestinationPath, &lib.ArchivePath,
@@ -1213,7 +1452,7 @@ func scanLibrary(s scanner) (*protocol.Library, error) {
 		&tier, &lib.CustomQuality, &lib.CustomSpeed,
 		&langsJSON, &keepDef, &keepForced,
 		&audioMode, &audioCodec, &audioDownmix, &cleanupExisting,
-		&lib.ExtraFFmpegArgs, &enabled, &lib.CreatedAt, &lib.UpdatedAt,
+		&lib.ExtraFFmpegArgs, &allowedNodesJSON, &enabled, &lib.CreatedAt, &lib.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -1233,6 +1472,9 @@ func scanLibrary(s scanner) (*protocol.Library, error) {
 	lib.Enabled = enabled != 0
 	if err := json.Unmarshal([]byte(langsJSON), &lib.KeepLanguages); err != nil {
 		lib.KeepLanguages = []string{"eng", "und"}
+	}
+	if err := json.Unmarshal([]byte(allowedNodesJSON), &lib.AllowedNodeIDs); err != nil {
+		lib.AllowedNodeIDs = []string{}
 	}
 	normalizeLibraryDefaults(&lib)
 	return &lib, nil
@@ -1265,6 +1507,10 @@ func scanNode(s scanner) (*protocol.Node, error) {
 	}
 	if node.RoutingRules.DisabledEncoders == nil {
 		node.RoutingRules.DisabledEncoders = []string{}
+	}
+	node.RoutingRules.Priority = NormalizeNodePriority(node.RoutingRules.Priority)
+	if node.RoutingRules.MinQueueDepth < 0 {
+		node.RoutingRules.MinQueueDepth = 0
 	}
 	return &node, nil
 }

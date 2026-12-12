@@ -404,6 +404,20 @@ func (h *Hub) SendNodeSelfUpdate(nodeID, expectedSHA string) bool {
 	return true
 }
 
+// SendWakeClaim nudges a connected worker node to check the queue immediately.
+func (h *Hub) SendWakeClaim(nodeID string) bool {
+	h.mu.RLock()
+	client := h.nodeConns[nodeID]
+	h.mu.RUnlock()
+	if client == nil {
+		return false
+	}
+	h.sendToNode(client, protocol.NodeWSMessage{
+		Type: "wake_claim",
+	})
+	return true
+}
+
 func (h *Hub) EmitUpdateStatus(st protocol.UpdateStatus) {
 	h.broadcastUI(protocol.UIWSMessage{
 		Type:         "update_status",

@@ -393,27 +393,29 @@ func TestLegacySchemaMigration(t *testing.T) {
 
 	// Verify VideoCopy job claims with encoder="copy" even on an HEVC-only node for an AV1 library
 	av1Lib := &protocol.Library{
-		Name:          "AV1Cleanup",
-		SourcePath:    "/media/av1",
-		OutputMode:    protocol.OutputModeOverwrite,
-		TargetCodec:   protocol.TargetCodecAV1,
-		CropBlackBars: true,
-		Enabled:       true,
+		Name:           "AV1Cleanup",
+		SourcePath:     "/media/av1",
+		OutputMode:     protocol.OutputModeOverwrite,
+		TargetCodec:    protocol.TargetCodecAV1,
+		CropBlackBars:  true,
+		AllowedNodeIDs: []string{"node-a", "node-b"},
+		Enabled:        true,
 	}
 	if err := repo.CreateLibrary(av1Lib); err != nil {
 		t.Fatal(err)
 	}
 	gotAV1Lib, err := repo.GetLibrary(av1Lib.ID)
-	if err != nil || !gotAV1Lib.CropBlackBars {
-		t.Fatalf("expected CropBlackBars=true to persist, got lib=%+v err=%v", gotAV1Lib, err)
+	if err != nil || !gotAV1Lib.CropBlackBars || len(gotAV1Lib.AllowedNodeIDs) != 2 {
+		t.Fatalf("expected CropBlackBars=true & AllowedNodeIDs=[node-a,node-b], got lib=%+v err=%v", gotAV1Lib, err)
 	}
 	av1Lib.CropBlackBars = false
+	av1Lib.AllowedNodeIDs = []string{}
 	if err := repo.UpdateLibrary(av1Lib); err != nil {
 		t.Fatal(err)
 	}
 	gotAV1Lib2, err := repo.GetLibrary(av1Lib.ID)
-	if err != nil || gotAV1Lib2.CropBlackBars {
-		t.Fatalf("expected CropBlackBars=false after update, got lib=%+v err=%v", gotAV1Lib2, err)
+	if err != nil || gotAV1Lib2.CropBlackBars || len(gotAV1Lib2.AllowedNodeIDs) != 0 {
+		t.Fatalf("expected CropBlackBars=false & empty AllowedNodeIDs after update, got lib=%+v err=%v", gotAV1Lib2, err)
 	}
 	if _, err := repo.UpsertScannedJob(&protocol.Job{
 		LibraryID:    av1Lib.ID,
@@ -503,5 +505,154 @@ func TestStagedStatusAndReleaseJob(t *testing.T) {
 	unchanged, err := repo.ReleaseJob(j1.ID, "node-a")
 	if err != nil || unchanged.Status != protocol.JobStatusEncoding {
 		t.Fatalf("expected encoding job not to be released, got %+v err=%v", unchanged, err)
+	}
+}
+
+func TestNodePriorityOverflowAndLibraryAllowedNodes(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := NewRepository(db)
+	if err := repo.SetQueueSortOrder(protocol.QueueOrderFIFO); err != nil {
+		t.Fatal(err)
+	}
+
+	libAll := &protocol.Library{Name: "AllNodes", SourcePath: "/media/all", OutputMode: protocol.OutputModeOverwrite, Enabled: true}
+	libRTXOnly := &protocol.Library{Name: "RTXOnly", SourcePath: "/media/rtx", OutputMode: protocol.OutputModeOverwrite, AllowedNodeIDs: []string{"rtx-node"}, Enabled: true}
+	libQSVOnly := &protocol.Library{Name: "QSVOnly", SourcePath: "/media/qsv", OutputMode: protocol.OutputModeOverwrite, AllowedNodeIDs: []string{"qsv-node"}, Enabled: true}
+	for _, l := range []*protocol.Library{libAll, libRTXOnly, libQSVOnly} {
+		if err := repo.CreateLibrary(l); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Library.AllowedNodeIDs + Node.AllowedLibraryIDs AND enforcement
+	if _, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID: libRTXOnly.ID, RelativePath: "rtx1.mkv", StreamMap: protocol.StreamMap{VideoIndex: 0}, Status: protocol.JobStatusPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := repo.ClaimNextPendingJobWithOptions(ClaimOptions{
+		NodeID: "qsv-node", OfferedEncoders: []string{"hevc_qsv"}, Routing: protocol.NodeRoutingRules{Priority: 50},
+	}); err != ErrNoPendingJob {
+		t.Fatalf("expected ErrNoPendingJob when library restricts to rtx-node, got %v", err)
+	}
+	// If rtx-node restricts its AllowedLibraryIDs to libAll, it must NOT claim libRTXOnly either (AND logic)
+	if _, _, _, _, err := repo.ClaimNextPendingJobWithOptions(ClaimOptions{
+		NodeID: "rtx-node", OfferedEncoders: []string{"hevc_nvenc"}, Routing: protocol.NodeRoutingRules{Priority: 100, AllowedLibraryIDs: []int64{libAll.ID}},
+	}); err != ErrNoPendingJob {
+		t.Fatalf("expected AND logic to block rtx-node when node omits libRTXOnly, got %v", err)
+	}
+	// Matching node claims libRTXOnly cleanly
+	cRTX, _, _, _, err := repo.ClaimNextPendingJobWithOptions(ClaimOptions{
+		NodeID: "rtx-node", OfferedEncoders: []string{"hevc_nvenc"}, Routing: protocol.NodeRoutingRules{Priority: 100},
+	})
+	if err != nil || cRTX.RelativePath != "rtx1.mkv" {
+		t.Fatalf("expected rtx-node to claim rtx1.mkv, got %+v err=%v", cRTX, err)
+	}
+
+	// 2. Per-job affinity isolation: idle high-priority node restricted to libAll must NOT block qsv-node on libQSVOnly
+	if _, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID: libQSVOnly.ID, RelativePath: "qsv1.mkv", StreamMap: protocol.StreamMap{VideoIndex: 0}, Status: protocol.JobStatusPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rtxRestrictedPeer := PeerCandidate{
+		NodeID: "rtx-node", Priority: 100, FreeGPUSlots: 1, GPUEncoders: []string{"hevc_nvenc"},
+		Routing: protocol.NodeRoutingRules{Priority: 100, AllowedLibraryIDs: []int64{libAll.ID}},
+	}
+	cQSV, _, _, wakes, err := repo.ClaimNextPendingJobWithOptions(ClaimOptions{
+		NodeID: "qsv-node", OfferedEncoders: []string{"hevc_qsv"}, Routing: protocol.NodeRoutingRules{Priority: 50},
+		Peers: []PeerCandidate{rtxRestrictedPeer},
+	})
+	if err != nil || cQSV.RelativePath != "qsv1.mkv" || len(wakes) != 0 {
+		t.Fatalf("expected qsv-node to claim qsv1.mkv unblocked with no wakes, got job=%+v wakes=%v err=%v", cQSV, wakes, err)
+	}
+
+	// 3. Priority gating (1 pending job in libAll): qsv-node yields to idle rtx-node and wakes it
+	j1, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID: libAll.ID, RelativePath: "shared1.mkv", StreamMap: protocol.StreamMap{VideoIndex: 0}, Status: protocol.JobStatusPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtxOpenPeer := PeerCandidate{
+		NodeID: "rtx-node", Priority: 100, FreeGPUSlots: 1, GPUEncoders: []string{"hevc_nvenc"},
+		Routing: protocol.NodeRoutingRules{Priority: 100},
+	}
+	_, _, _, wakes, err = repo.ClaimNextPendingJobWithOptions(ClaimOptions{
+		NodeID: "qsv-node", OfferedEncoders: []string{"hevc_qsv"}, Routing: protocol.NodeRoutingRules{Priority: 50},
+		Peers: []PeerCandidate{rtxOpenPeer},
+	})
+	if err != ErrNoPendingJob || len(wakes) != 1 || wakes[0] != "rtx-node" {
+		t.Fatalf("expected qsv-node to yield shared1.mkv and wake rtx-node, got wakes=%v err=%v", wakes, err)
+	}
+
+	// 4. Simulated multi-slot overflow (2 pending jobs, rtx-node has 1 free slot): qsv-node yields j1 and claims j2!
+	j2, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID: libAll.ID, RelativePath: "shared2.mkv", StreamMap: protocol.StreamMap{VideoIndex: 0}, Status: protocol.JobStatusPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, _, _, wakes, err := repo.ClaimNextPendingJobWithOptions(ClaimOptions{
+		NodeID: "qsv-node", OfferedEncoders: []string{"hevc_qsv"}, Routing: protocol.NodeRoutingRules{Priority: 50},
+		Peers: []PeerCandidate{rtxOpenPeer},
+	})
+	if err != nil || c2.ID != j2.ID || len(wakes) != 1 || wakes[0] != "rtx-node" {
+		t.Fatalf("expected qsv-node to yield j1 (%d) and claim j2 (%d), got job=%+v wakes=%v err=%v", j1.ID, j2.ID, c2, wakes, err)
+	}
+
+	// rtx-node claims its yielded job j1 cleanly
+	c1, _, _, _, err := repo.ClaimNextPendingJobWithOptions(ClaimOptions{
+		NodeID: "rtx-node", OfferedEncoders: []string{"hevc_nvenc"}, Routing: protocol.NodeRoutingRules{Priority: 100},
+	})
+	if err != nil || c1.ID != j1.ID {
+		t.Fatalf("expected rtx-node to claim j1 (%d), got %+v err=%v", j1.ID, c1, err)
+	}
+
+	// 5. Prefetch claim from high-priority rtx-node yields when only 1 job exists and qsv-node has an idle slot
+	j3, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID: libAll.ID, RelativePath: "shared3.mkv", StreamMap: protocol.StreamMap{VideoIndex: 0}, Status: protocol.JobStatusPending,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	qsvIdlePeer := PeerCandidate{
+		NodeID: "qsv-node", Priority: 50, FreeGPUSlots: 1, GPUEncoders: []string{"hevc_qsv"},
+		Routing: protocol.NodeRoutingRules{Priority: 50},
+	}
+	_, _, _, wakes, err = repo.ClaimNextPendingJobWithOptions(ClaimOptions{
+		NodeID: "rtx-node", OfferedEncoders: []string{"hevc_nvenc"}, Routing: protocol.NodeRoutingRules{Priority: 100},
+		IsPrefetch: true, Peers: []PeerCandidate{qsvIdlePeer},
+	})
+	if err != ErrNoPendingJob || len(wakes) != 1 || wakes[0] != "qsv-node" {
+		t.Fatalf("expected prefetch on rtx-node to yield shared3 to idle qsv-node, got wakes=%v err=%v", wakes, err)
+	}
+
+	// 6. MinQueueDepth: cpu-node with MinQueueDepth=3 rejects when 2 compatible jobs remain, accepts when 3 exist
+	if _, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID: libAll.ID, RelativePath: "shared4.mkv", StreamMap: protocol.StreamMap{VideoIndex: 0}, Status: protocol.JobStatusPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := repo.ClaimNextPendingJobWithOptions(ClaimOptions{
+		NodeID: "cpu-node", OfferedEncoders: []string{"libx265"}, Routing: protocol.NodeRoutingRules{Priority: 10, MinQueueDepth: 3},
+	}); err != ErrNoPendingJob {
+		t.Fatalf("expected MinQueueDepth=3 to reject with only 2 pending jobs, got %v", err)
+	}
+	if _, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID: libAll.ID, RelativePath: "shared5.mkv", StreamMap: protocol.StreamMap{VideoIndex: 0}, Status: protocol.JobStatusPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cMinQ, _, _, _, err := repo.ClaimNextPendingJobWithOptions(ClaimOptions{
+		NodeID: "cpu-node", OfferedEncoders: []string{"libx265"}, Routing: protocol.NodeRoutingRules{Priority: 10, MinQueueDepth: 3},
+	})
+	if err != nil || cMinQ.ID != j3.ID {
+		t.Fatalf("expected MinQueueDepth=3 to claim earliest remaining job %d once 3 pending jobs exist, got %+v err=%v", j3.ID, cMinQ, err)
 	}
 }

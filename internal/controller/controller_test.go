@@ -18,6 +18,8 @@ import (
 	"convertarr/internal/discovery"
 	"convertarr/internal/protocol"
 	"convertarr/internal/scanner"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestCommitModesAndRangeAPI(t *testing.T) {
@@ -738,6 +740,125 @@ func TestReleaseEndpointForStagedJob(t *testing.T) {
 	claim2Resp.Body.Close()
 	if claim2Resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected node-2 to claim released job (200), got %d", claim2Resp.StatusCode)
+	}
+}
+
+func TestNodePriorityClaimAndWakeClaim(t *testing.T) {
+	db, err := database.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	repo := database.NewRepository(db)
+	hub := NewHub(repo)
+	sc := scanner.NewScanner(repo, hub)
+	srv := NewServer(repo, hub, sc, "prio-secret", "")
+	defer srv.pauseMgr.Stop()
+
+	srcDir := t.TempDir()
+	lib := &protocol.Library{
+		Name:       "Movies",
+		SourcePath: srcDir,
+		OutputMode: protocol.OutputModeOverwrite,
+		Enabled:    true,
+	}
+	if err := repo.CreateLibrary(lib); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.UpsertScannedJob(&protocol.Job{
+		LibraryID:    lib.ID,
+		RelativePath: "priority_movie.mkv",
+		StreamMap:    protocol.StreamMap{VideoIndex: 0},
+		Status:       protocol.JobStatusPending,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/node"
+	hdr := http.Header{}
+	hdr.Set("Authorization", "Bearer prio-secret")
+
+	// Connect high-priority RTX node via WS (Priority 100, 1 free GPU slot)
+	rtxConn, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rtxConn.Close()
+	if err := rtxConn.WriteJSON(protocol.NodeWSMessage{
+		Type:         "register",
+		NodeID:       "rtx-high",
+		Name:         "RTX-High",
+		Capabilities: &protocol.Capabilities{NVENC: true, MaxConcurrentGPU: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Read initial config_update
+	var initMsg protocol.NodeWSMessage
+	_ = rtxConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := rtxConn.ReadJSON(&initMsg); err != nil || initMsg.Type != "config_update" {
+		t.Fatalf("expected initial config_update on rtx-high, got %+v err=%v", initMsg, err)
+	}
+	if _, err := repo.UpdateNodeConfig(
+		"rtx-high",
+		protocol.Capabilities{NVENC: true, MaxConcurrentGPU: 1},
+		protocol.CourtesyRules{},
+		nil,
+		protocol.NodeRoutingRules{Priority: 100},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Connect lower-priority QSV node via WS (Priority 50)
+	qsvConn, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer qsvConn.Close()
+	if err := qsvConn.WriteJSON(protocol.NodeWSMessage{
+		Type:         "register",
+		NodeID:       "qsv-low",
+		Name:         "QSV-Low",
+		Capabilities: &protocol.Capabilities{QSV: true, MaxConcurrentGPU: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = qsvConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := qsvConn.ReadJSON(&initMsg); err != nil || initMsg.Type != "config_update" {
+		t.Fatalf("expected initial config_update on qsv-low, got %+v err=%v", initMsg, err)
+	}
+
+	// qsv-low attempts to claim -> must get 204 No Content and trigger wake_claim on rtx-high
+	cLowReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/nodes/qsv-low/claim", strings.NewReader(`{"encoders":["hevc_qsv"]}`))
+	cLowReq.Header.Set("Authorization", "Bearer prio-secret")
+	cLowResp, err := http.DefaultClient.Do(cLowReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cLowResp.Body.Close()
+	if cLowResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 yield from qsv-low when idle rtx-high is available, got %d", cLowResp.StatusCode)
+	}
+
+	var wakeMsg protocol.NodeWSMessage
+	_ = rtxConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if err := rtxConn.ReadJSON(&wakeMsg); err != nil || wakeMsg.Type != "wake_claim" {
+		t.Fatalf("expected wake_claim WS message on rtx-high, got %+v err=%v", wakeMsg, err)
+	}
+
+	// rtx-high claims -> must succeed with 200 OK
+	cHighReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/nodes/rtx-high/claim", strings.NewReader(`{"encoders":["hevc_nvenc"]}`))
+	cHighReq.Header.Set("Authorization", "Bearer prio-secret")
+	cHighResp, err := http.DefaultClient.Do(cHighReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cHighResp.Body.Close()
+	if cHighResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected rtx-high claim 200 OK, got %d", cHighResp.StatusCode)
 	}
 }
 

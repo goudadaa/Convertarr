@@ -671,6 +671,106 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
+func filterDisabledPeerEncoders(candidates, disabled []string) []string {
+	if len(disabled) == 0 {
+		return candidates
+	}
+	disabledSet := make(map[string]bool, len(disabled))
+	for _, d := range disabled {
+		e := strings.ToLower(strings.TrimSpace(d))
+		if e != "" {
+			disabledSet[e] = true
+		}
+	}
+	out := make([]string, 0, len(candidates))
+	for _, c := range candidates {
+		if !disabledSet[strings.ToLower(c)] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (s *Server) buildPeerCandidates(excludeNodeID string) []database.PeerCandidate {
+	nodes, err := s.repo.ListNodes()
+	if err != nil {
+		return nil
+	}
+	peers := make([]database.PeerCandidate, 0, len(nodes))
+	for i := range nodes {
+		n := nodes[i]
+		if n.ID == excludeNodeID {
+			continue
+		}
+		s.hub.EnrichNode(&n)
+		if n.Status != protocol.NodeStatusOnline || !s.hub.IsNodeConnected(n.ID) || n.Updating {
+			continue
+		}
+		if s.pauseMgr != nil && s.pauseMgr.IsNodePaused(n.ID) {
+			continue
+		}
+
+		freeGPU := max(0, n.Capabilities.MaxConcurrentGPU-n.ActiveGPU)
+		freeCPU := max(0, n.Capabilities.MaxConcurrentCPU-n.ActiveCPU)
+		if freeGPU == 0 && freeCPU == 0 {
+			continue
+		}
+
+		var gpuEncs []string
+		if freeGPU > 0 {
+			if n.Capabilities.NVENC {
+				gpuEncs = append(gpuEncs, "hevc_nvenc")
+			}
+			if n.Capabilities.AV1NVENC {
+				gpuEncs = append(gpuEncs, "av1_nvenc")
+			}
+			if n.Capabilities.QSV {
+				gpuEncs = append(gpuEncs, "hevc_qsv")
+			}
+			if n.Capabilities.AV1QSV {
+				gpuEncs = append(gpuEncs, "av1_qsv")
+			}
+			gpuEncs = filterDisabledPeerEncoders(gpuEncs, n.RoutingRules.DisabledEncoders)
+		}
+
+		var cpuEncs []string
+		if freeCPU > 0 {
+			if n.Capabilities.CPU {
+				cpuEncs = append(cpuEncs, "libx265")
+			}
+			if n.Capabilities.AV1CPU {
+				cpuEncs = append(cpuEncs, "libsvtav1")
+			}
+			cpuEncs = filterDisabledPeerEncoders(cpuEncs, n.RoutingRules.DisabledEncoders)
+		}
+
+		if len(gpuEncs) == 0 && len(cpuEncs) == 0 {
+			continue
+		}
+
+		var freeBytes, totalBytes int64
+		if st, ok := s.hub.GetNodeStorage(n.ID); ok {
+			freeBytes = st.FreeBytes
+			totalBytes = st.TotalBytes
+		}
+
+		peers = append(peers, database.PeerCandidate{
+			NodeID:       n.ID,
+			Priority:     n.RoutingRules.Priority,
+			MinQueue:     n.RoutingRules.MinQueueDepth,
+			FreeGPUSlots: freeGPU,
+			FreeCPUSlots: freeCPU,
+			GPUEncoders:  gpuEncs,
+			CPUEncoders:  cpuEncs,
+			FreeBytes:    freeBytes,
+			TotalBytes:   totalBytes,
+			PathMappings: n.PathMappings,
+			Routing:      n.RoutingRules,
+		})
+	}
+	return peers
+}
+
 func (s *Server) handleClaimJob(w http.ResponseWriter, r *http.Request) {
 	nodeID := r.PathValue("id")
 	var req protocol.ClaimRequest
@@ -711,7 +811,20 @@ func (s *Server) handleClaimJob(w http.ResponseWriter, r *http.Request) {
 		offered = []string{strings.TrimSpace(req.Encoder)}
 	}
 
-	job, lib, selectedEnc, err := s.repo.ClaimNextPendingJob(nodeID, offered, freeBytes, totalBytes, node.PathMappings, node.RoutingRules)
+	peers := s.buildPeerCandidates(nodeID)
+	job, lib, selectedEnc, wakeNodeIDs, err := s.repo.ClaimNextPendingJobWithOptions(database.ClaimOptions{
+		NodeID:          nodeID,
+		OfferedEncoders: offered,
+		FreeBytes:       freeBytes,
+		TotalBytes:      totalBytes,
+		PathMappings:    node.PathMappings,
+		Routing:         node.RoutingRules,
+		IsPrefetch:      req.IsPrefetch,
+		Peers:           peers,
+	})
+	for _, wid := range wakeNodeIDs {
+		s.hub.SendWakeClaim(wid)
+	}
 	if err != nil {
 		if errors.Is(err, database.ErrNoPendingJob) {
 			w.WriteHeader(http.StatusNoContent)

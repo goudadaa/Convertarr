@@ -34,6 +34,8 @@ export interface NodeRoutingRules {
   max_resolution_height: number;
   disabled_encoders: string[];
   disable_prefetch?: boolean;
+  priority?: number;
+  min_queue_depth?: number;
 }
 
 export interface CourtesyRules {
@@ -95,6 +97,7 @@ export interface Library {
   audio_downmix_stereo: boolean;
   cleanup_existing_codec: boolean;
   extra_ffmpeg_args: string;
+  allowed_node_ids: string[];
   enabled: boolean;
   created_at?: string;
   updated_at?: string;
